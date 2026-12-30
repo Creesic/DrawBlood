@@ -1,0 +1,4 @@
+namespace kernels
+
+/// @gpu(fragment)
+pub fn color(tint: simd<f32, 4>) -> simd<f32, 4> { tint }

@@ -1,0 +1,4 @@
+/// @gpu(fragment)
+pub fn textured(uv: simd<f32, 4>) -> simd<f32, 4> {
+    sample_grad(uv, ddx(uv), ddy(uv))
+}

@@ -51,6 +51,21 @@ priv fn float_signature(p: Program, k: Kernel, func: blood.DefFn) -> Extra fails
     extra
 }
 
+// Literals are in scope at function entry and must precede all Emit ranges.
+priv fn float_literals(p: Program, zero: bnaga.ExprId, mut f: bnaga.Function) -> Map<u32, bnaga.ExprId> {
+    let literals: Map<u32, bnaga.ExprId> = Map.new()
+    literals.insert(0, zero)
+    for item in p.items {
+        for j in 0..item.def.exprs.len() {
+            if item.def.exprs[j] is .Lit { lit: .F32 { bits } } && !(try literals.get(bits)).ok().is_some() {
+                let at = span(item, std.meta.Expr { id: j })
+                literals.insert(bits, f.exprs.push(.Literal(.F32(f32.from_bits(bits))), at))
+            }
+        }
+    }
+    literals
+}
+
 priv fn lower_float(p: Program) -> bnaga.Module fails { Problem } {
     let last = p.items.len() - 1
     let k = p.items[last]
@@ -106,17 +121,7 @@ priv fn lower_float(p: Program) -> bnaga.Module fails { Problem } {
     let output = resource(mut m, mut f, "output_data", dst_ty, .Storage { access: bnaga.ACCESS_LOAD | bnaga.ACCESS_STORE })
     let uniform = resource(mut m, mut f, "params", params, .Uniform)
     let zero = f.exprs.push(.Literal(.F32(0.0f32)), s)
-    // Literals are in scope at function entry and must precede all Emit ranges.
-    let literals: Map<u32, bnaga.ExprId> = Map.new()
-    literals.insert(0, zero)
-    for item in p.items {
-        for j in 0..item.def.exprs.len() {
-            if item.def.exprs[j] is .Lit { lit: .F32 { bits } } && !(try literals.get(bits)).ok().is_some() {
-                let at = span(item, std.meta.Expr { id: j })
-                literals.insert(bits, f.exprs.push(.Literal(.F32(f32.from_bits(bits))), at))
-            }
-        }
-    }
+    let literals = float_literals(p, zero, mut f)
     let lanes: Vec<bnaga.ExprId> = []
     if extra is .Links {
         for lane in 0..15u32 { lanes.push(f.exprs.push(.Literal(.U32(lane)), s)) }

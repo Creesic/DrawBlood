@@ -170,6 +170,16 @@ def build_host(base, layout, offsets, length, passes=None, replays=1):
     require(strides == [b["stride"] * b.get("elements", 1) for b in layout["bindings"][:-1]], "host stride mismatch")
     motion = layout.get("feedback") is not None
     group = layout.get("collective")
+    graphics = layout.get("render")
+    if graphics:
+        require(not group and not motion and passes is None and replays == 1
+                and layout["entry"] == "predict" and strides == [32, 32] and layout["dynamic"]
+                and layout["capacity"] == 12 and offsets == [0, 512, 1024]
+                and graphics["texture"] >= offsets[2] + 16
+                and graphics["color"] == graphics["texture"] + 4 * graphics["side"] ** 2
+                and graphics["depth"] == graphics["color"] + 4 * graphics["width"] * graphics["height"]
+                and length == graphics["depth"] + 4 * graphics["width"] * graphics["height"],
+                "invalid simulation or render layout")
     if group:
         check_group_features(layout)
         require(not motion and passes is None and strides == [4, 4] and layout["workgroup"] == [64, 1, 1]
@@ -189,6 +199,10 @@ def build_host(base, layout, offsets, length, passes=None, replays=1):
         f"const REPLAYS: u32 = {replays}\n"
         f"const MOTION: bool = {str(motion).lower()}\n"
         f"const PROFILE: bool = {str(motion or bool(group)).lower()}\n"
+        f"const GRAPHICS: bool = {str(bool(graphics)).lower()}\n"
+        + "".join(f"const DRAW_{key.upper()}: {ty} = {(graphics or {}).get(key, 1)}\n"
+                  for key, ty in (("width", "u32"), ("height", "u32"), ("side", "u32"),
+                                  ("texture", "u64"), ("color", "u64"), ("depth", "u64"))) +
         f"const COLLECTIVE: bool = {str(bool(group)).lower()}\n"
         f"const SHARED_BYTES: u32 = {group['shared_bytes'] if group else 0}\n"
         f"const ACCUMULATE: bool = {str(bool(group and group['scope'] == 'device')).lower()}\n"
@@ -209,7 +223,7 @@ def dispatch(base, exe, report, offsets, case):
         report["shader_sha256"] = sha(base / (report["pass"] + ".spv"))
     report.update(offsets=offsets, workgroup=[64, 1, 1],
                   groups=[case["groups_x"], 1, 1])
-    if "collective" not in report:
+    if "collective" not in report and "render" not in report:
         report["vectors_sha256"] = sha(VECTORS)
     (base / "vk_layer_settings.txt").write_text(
         "khronos_validation.validate_sync = true\n"

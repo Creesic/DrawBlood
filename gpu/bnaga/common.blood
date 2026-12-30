@@ -95,8 +95,8 @@ fn validate_and_emit(m: bnaga.Module, uses: Vec<u8> = []) -> u8 needs { std.sys.
     } catch { e => return refuse(std.text.join(e.chain, ": ")) }
     let expected: Vec<u8> = if m.globals.len() == 3 { [bnaga.USE_READ, bnaga.USE_WRITE, bnaga.USE_READ] }
         else { [bnaga.USE_READ, bnaga.USE_READ, bnaga.USE_WRITE, bnaga.USE_READ] }
-    if uses.len() > 0 {
-        if info.entry_points[0].global_uses != uses { return refuse("invalid workgroup resource use") }
+    if uses.len() > 0 || !(m.entry_points[0].stage is .Compute) {
+        if info.entry_points[0].global_uses != uses { return refuse("invalid shader resource use") }
     } else if info.entry_points[0].global_uses != expected { return refuse("invalid resource use") }
     emit(m, info)
 }

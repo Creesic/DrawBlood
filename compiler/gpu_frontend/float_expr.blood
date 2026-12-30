@@ -49,7 +49,7 @@ priv fn expression(p: Program, inputs: FloatInputs, frame: Frame, e: std.meta.Ex
     match k.def.exprs[e.id] {
         .Block { .. } => expression(p, inputs, frame, single(k, e)?, mut f)?
         .Param { index } => {
-            if frame.item + 1 == p.items.len() {
+            if p.stage is .Compute && frame.item + 1 == p.items.len() {
                 let dt_slot = if inputs.extra is .None { 4u32 } else { 5u32 }
                 if index != dt_slot || !p.particle.is_some() { fail problem(k, e, "expected dt or an indexed input") }
                 return inputs.dt
@@ -67,6 +67,7 @@ priv fn expression(p: Program, inputs: FloatInputs, frame: Frame, e: std.meta.Ex
             expression(p, inputs, inner, body, mut f)?
         }
         .Index { base, index } => {
+            if !(p.stage is .Compute) { fail problem(k, e, "unsupported graphics buffer load") }
             if frame.item + 1 != p.items.len() { fail problem(k, e, "no helper loads") }
             let .Param { index: slot } = k.def.exprs[base.id] else { fail problem(k, e, "expected input slice") }
             if slot != 1 && !(slot == 2 && inputs.extra is .Drive) {
@@ -108,12 +109,12 @@ priv fn expression(p: Program, inputs: FloatInputs, frame: Frame, e: std.meta.Ex
             f.exprs.push(.AccessIndex { base: obj, index: field_number(k, e, field)? }, s)
         }
         .StructInit { ty, fields, .. } => {
-            if !p.particle.is_some() || target(k, ty, e)? != 3 || fields.len() != 2 {
-                fail problem(k, e, "expected complete Particle")
+            if !(p.particle.is_some() || p.stage is .Vertex) || target(k, ty, e)? != 3 || fields.len() != 2 {
+                fail problem(k, e, "expected complete output record")
             }
             let ids: Vec<bnaga.ExprId> = [inputs.zero, inputs.zero]
             for field in fields {
-                let index = field_number(k, e, field.name)?
+                let index = if p.stage is .Vertex { vertex_field(k, e, field.name)? } else { field_number(k, e, field.name)? }
                 ids[index.to_u64()] = expression(p, inputs, frame, field.value, mut f)?
             }
             let components = f.exprs.list(ids)
@@ -147,6 +148,11 @@ priv fn expression(p: Program, inputs: FloatInputs, frame: Frame, e: std.meta.Ex
                 return f.exprs.push(.Compose { ty: inputs.vec4, components }, s)
             }
             let ix = id - 3
+            if p.sampled && ix < 3 {
+                let values: Vec<bnaga.ExprId> = []
+                for arg in args { values.push(expression(p, inputs, frame, arg.value, mut f)?) }
+                return texture_call(mut f, inputs, ix, values, s)
+            }
             if ix >= frame.item { fail problem(k, e, "recursive GPU call") }
             let .Fn { func } = p.items[ix].def.kind else { fail problem(k, e, "expected pure helper") }
             if args.len() != func.params.len() { fail problem(k, e, "expected all helper arguments") }

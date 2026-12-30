@@ -1,9 +1,53 @@
 # DrawBlood
 
-DrawBlood compiles a restricted Blood compute function into SPIR-V 1.5
-for Vulkan 1.2. The Windows suite checks RTX 4090 results against CPU
+DrawBlood compiles a restricted subset of Blood compute, vertex and fragment
+functions into SPIR-V 1.5 for Vulkan 1.2. The Windows suite checks RTX 4090 results against CPU
 references. Metal source generation is covered by the separate hand-built
 Phase 0 test. Neither path uses WGSL.
+
+## Phase 7 · Render textured geometry on Vulkan
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase7.ps1
+~~~
+
+This offscreen test needs NumPy and the Phase 2 toolchain. The printed
+`render` directory contains PNGs from the RTX 4090 color attachment,
+the input atlas, shader bundles, validation logs and `results.json`.
+Raw color and depth readbacks remain in the reported work directory.
+
+The [graphics compiler](compiler/gpu_frontend/graphics.blood) accepts
+`/// @gpu(vertex)` and `/// @gpu(fragment)` on checked Blood functions.
+The [vertex shader](kernels/render/mesh.blood) takes two float4 attributes
+at locations 0 and 1. It returns clip position and one perspective-correct
+float4 at location 0. The fragment stage writes one RGBA color. Its optional
+[texture prelude](kernels/render/texture.blood) exposes screen derivatives
+and gradient sampling of a single 2D image with a separate sampler at
+set 0, bindings 0 and 1. The host uses nearest sampling with clamped
+edges and one mip level. A positive Vulkan viewport puts the origin at
+the upper left, with depth in [0, 1].
+
+Each frame runs [predict](kernels/predict.blood) and a draw in one command
+buffer. A compute-write to vertex-input barrier makes the predicted
+32-byte records available directly as vertices. The fixture uses positive
+inverse mass as clip w and the second vector as color or UV data.
+The host reads back only after the draw and both image copies finish.
+
+* `triangle.png` checks color interpolation and varying depth.
+* `before.png` and `cards.png` compare the same starting particles at
+  time steps 0 and 0.25. The near card draws first, so overlapping pixels
+  test depth rejection of the later card.
+* `gradient_check.png` uses [another fragment shader](kernels/render/offset.blood)
+  on geometry with one texel per pixel. It uses the two derivatives to
+  sample eight texels right and five down.
+
+The [CPU reference](tools/render_gpu.py) snaps projected vertices to the
+device's subpixel grid and computes pixel-center coverage, depth and
+perspective-correct attributes. It excludes ambiguous edge and texel ties
+and requires over 99% coverage of the framebuffer. Textured colors must
+match exactly. Interpolated colors allow one UNORM step and depth allows
+an absolute error of 1e-6. The suite checks stage diagnostics, shader
+reflection, synchronization validation and all untouched buffer bytes.
 
 ## Phase 6 · Workgroup reductions and atomics
 

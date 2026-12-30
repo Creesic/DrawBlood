@@ -1,0 +1,102 @@
+namespace drawblood_vk
+
+// Resources stay alive through the fence in replay. The optional texture
+// and both targets occupy separate device-local allocations.
+priv fn draw(d: bgpu_vk.Device, family: u32, cmd: bgpu_vk.CommandBuffer, session: Session,
+             buffer: bgpu_vk.Buffer, count: u32)
+    needs { bgpu_vk.Driver, std.sys.Stdio, std.sys.Fs } fails { bgpu_vk.Error, Unavailable, std.sys.IoError } {
+    let textured = count == 12
+    let size = extent(DRAW_WIDTH, DRAW_HEIGHT)
+    let rgba = bgpu_vk.Format.R8G8B8A8_UNORM
+    let z = bgpu_vk.Format.D32_SFLOAT
+    let copy = bgpu_vk.ImageUsageFlags.TRANSFER_SRC
+    let color = image(d, rgba, size, copy.or(bgpu_vk.ImageUsageFlags.COLOR_ATTACHMENT))?
+    defer d.destroy_image(color)
+    let cm = memory_for(d, session.props, color)?
+    defer d.free_memory(cm)
+    d.bind_image_memory(color, cm, 0)?
+    let cv = image_view(d, color, rgba, bgpu_vk.ImageAspectFlags.COLOR)?
+    defer d.destroy_image_view(cv)
+    let depth = image(d, z, size, copy.or(bgpu_vk.ImageUsageFlags.DEPTH_STENCIL_ATTACHMENT))?
+    defer d.destroy_image(depth)
+    let dm = memory_for(d, session.props, depth)?
+    defer d.free_memory(dm)
+    d.bind_image_memory(depth, dm, 0)?
+    let dv = image_view(d, depth, z, bgpu_vk.ImageAspectFlags.DEPTH)?
+    defer d.destroy_image_view(dv)
+    let pass = offscreen_pass(d)?
+    defer d.destroy_render_pass(pass)
+    let views = [cv, dv]
+    let fb = bgpu_vk.FramebufferCreateInfo { render_pass: pass, width: DRAW_WIDTH, height: DRAW_HEIGHT, layers: 1 }
+    fb.set_attachments(views)
+    let target = d.create_framebuffer(fb)?
+    defer d.destroy_framebuffer(target)
+
+    let texture = image(d, rgba, extent(DRAW_SIDE, DRAW_SIDE),
+        bgpu_vk.ImageUsageFlags.SAMPLED.or(bgpu_vk.ImageUsageFlags.TRANSFER_DST))?
+    defer d.destroy_image(texture)
+    let tm = memory_for(d, session.props, texture)?
+    defer d.free_memory(tm)
+    d.bind_image_memory(texture, tm, 0)?
+    let view = image_view(d, texture, rgba, bgpu_vk.ImageAspectFlags.COLOR)?
+    defer d.destroy_image_view(view)
+    let clamp = bgpu_vk.SamplerAddressMode.CLAMP_TO_EDGE
+    let sampler = d.create_sampler(bgpu_vk.SamplerCreateInfo {
+        mag_filter: bgpu_vk.Filter.NEAREST, min_filter: bgpu_vk.Filter.NEAREST,
+        address_mode_u: clamp, address_mode_v: clamp, address_mode_w: clamp,
+    })?
+    defer d.destroy_sampler(sampler)
+    let bindings = [texture_binding(0, bgpu_vk.DescriptorType.SAMPLED_IMAGE), texture_binding(1, bgpu_vk.DescriptorType.SAMPLER)]
+    let schema_info = bgpu_vk.DescriptorSetLayoutCreateInfo {}
+    schema_info.set_bindings(bindings)
+    let schema = d.create_descriptor_set_layout(schema_info)?
+    defer d.destroy_descriptor_set_layout(schema)
+    let schemas = [schema]
+    let layouts = bgpu_vk.PipelineLayoutCreateInfo {}
+    layouts.set_set_layouts(schemas)
+    let layout = d.create_pipeline_layout(layouts)?
+    defer d.destroy_pipeline_layout(layout)
+    let pipeline = graphics_pipeline(d, pass, layout, textured)?
+    defer d.destroy_pipeline(pipeline)
+    let sizes = [
+        bgpu_vk.DescriptorPoolSize { ty: bgpu_vk.DescriptorType.SAMPLED_IMAGE, descriptor_count: 1 },
+        bgpu_vk.DescriptorPoolSize { ty: bgpu_vk.DescriptorType.SAMPLER, descriptor_count: 1 },
+    ]
+    let pool_info = bgpu_vk.DescriptorPoolCreateInfo { max_sets: 1 }
+    pool_info.set_pool_sizes(sizes)
+    let pool = d.create_descriptor_pool(pool_info)?
+    defer d.destroy_descriptor_pool(pool)
+    if textured {
+        upload_texture(d, cmd, buffer, texture)
+        bind_texture(d, cmd, layout, schema, pool, view, sampler)?
+    }
+
+    let dependency = bgpu_vk.BufferMemoryBarrier {
+        src_access_mask: bgpu_vk.AccessFlags.SHADER_WRITE, dst_access_mask: bgpu_vk.AccessFlags.VERTEX_ATTRIBUTE_READ,
+        src_queue_family_index: bgpu_vk.QUEUE_FAMILY_IGNORED, dst_queue_family_index: bgpu_vk.QUEUE_FAMILY_IGNORED,
+        buffer, offset: OFFSETS[1], size: count.to_u64() * 32,
+    }
+    d.cmd_pipeline_barrier(cmd, bgpu_vk.PipelineStageFlags.COMPUTE_SHADER, bgpu_vk.PipelineStageFlags.VERTEX_INPUT,
+        bgpu_vk.DependencyFlags {}, [], [dependency], [])
+    let clears = [
+        bgpu_vk.ClearValue { color: bgpu_vk.ClearColorValue { float32: [0.02745f32, 0.04314f32, 0.08627f32, 1.0f32] } },
+        bgpu_vk.ClearValue { depth_stencil: bgpu_vk.ClearDepthStencilValue { depth: 1.0 } },
+    ]
+    let begin = bgpu_vk.RenderPassBeginInfo { render_pass: pass, framebuffer: target, render_area: area() }
+    begin.set_clear_values(clears)
+    d.cmd_begin_render_pass(cmd, begin, bgpu_vk.SubpassContents.INLINE)
+    d.cmd_bind_pipeline(cmd, bgpu_vk.PipelineBindPoint.GRAPHICS, pipeline)
+    d.cmd_bind_vertex_buffers(cmd, 0, [buffer], [OFFSETS[1]])
+    d.cmd_draw(cmd, count, 1, 0, 0)
+    d.cmd_end_render_pass(cmd)
+    std.sys.Stdio.eprintln("DRAW|$count|$DRAW_WIDTH|$DRAW_HEIGHT")
+    let src = bgpu_vk.ImageLayout.TRANSFER_SRC_OPTIMAL
+    d.cmd_copy_image_to_buffer(cmd, color, src, buffer, [copy_region(DRAW_COLOR, bgpu_vk.ImageAspectFlags.COLOR, size)])
+    d.cmd_copy_image_to_buffer(cmd, depth, src, buffer, [copy_region(DRAW_DEPTH, bgpu_vk.ImageAspectFlags.DEPTH, size)])
+    let host = bgpu_vk.MemoryBarrier {
+        src_access_mask: bgpu_vk.AccessFlags.TRANSFER_WRITE, dst_access_mask: bgpu_vk.AccessFlags.HOST_READ,
+    }
+    d.cmd_pipeline_barrier(cmd, bgpu_vk.PipelineStageFlags.TRANSFER, bgpu_vk.PipelineStageFlags.HOST,
+        bgpu_vk.DependencyFlags {}, [host], [], [])
+    replay(d, family, cmd, session)?
+}

@@ -35,6 +35,10 @@ priv fn select_4090(instance: bgpu_vk.Instance) -> Adapter needs { bgpu_vk.Drive
         let families = instance.get_physical_device_queue_family_properties(physical)
         for i in 0..families.len() {
             if !families[i].queue_flags.contains(bgpu_vk.QueueFlags.COMPUTE) { continue }
+            if GRAPHICS && !families[i].queue_flags.contains(bgpu_vk.QueueFlags.GRAPHICS) { continue }
+            if GRAPHICS {
+                std.sys.Stdio.eprintln("SUBPIXEL_BITS|${p.limits.sub_pixel_precision_bits}")
+            }
             if COLLECTIVE {
                 let limits = p.limits
                 if limits.max_compute_work_group_invocations < 64 || limits.max_compute_work_group_size[0] < 64
@@ -98,6 +102,7 @@ priv fn run() needs { bgpu_vk.Driver, std.sys.Fs, std.sys.Stdio }
         fail Unavailable { why: "invalid element count" }
     }
     let groups = ((count + 63) / 64).to_u32()
+    if GRAPHICS && count != 3 && count != 12 { fail Unavailable { why: "invalid triangle list" } }
     std.sys.Stdio.eprintln("GROUPS|$groups")
     let entry = bgpu_vk.Entry.load()?
     defer entry.close()

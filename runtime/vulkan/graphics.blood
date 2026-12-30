@@ -1,0 +1,89 @@
+namespace drawblood_vk
+
+priv fn shader_module(d: bgpu_vk.Device, path: str) -> bgpu_vk.ShaderModule
+    needs { bgpu_vk.Driver, std.sys.Fs } fails { bgpu_vk.Error, Unavailable, std.sys.IoError } {
+    let words = read_shader(path)?
+    defer bgpu_vk.keep(words)
+    d.create_shader_module(bgpu_vk.ShaderModuleCreateInfo {
+        code_size: words.len() * 4, p_code: bgpu_vk.At.u32_slice(words),
+    })?
+}
+
+priv fn graphics_pipeline(d: bgpu_vk.Device, pass: bgpu_vk.RenderPass, layout: bgpu_vk.PipelineLayout, textured: bool)
+    -> bgpu_vk.Pipeline needs { bgpu_vk.Driver, std.sys.Fs } fails { bgpu_vk.Error, Unavailable, std.sys.IoError } {
+    let vert = shader_module(d, "mesh.spv")?
+    defer d.destroy_shader_module(vert)
+    let frag = shader_module(d, if textured { "textured.spv" } else { "color.spv" })?
+    defer d.destroy_shader_module(frag)
+    let stages = [
+        bgpu_vk.PipelineShaderStageCreateInfo {
+            stage: bgpu_vk.ShaderStageFlags.VERTEX, module: vert, p_name: bgpu_vk.CStrPtr.of(c"mesh"),
+        },
+        bgpu_vk.PipelineShaderStageCreateInfo {
+            stage: bgpu_vk.ShaderStageFlags.FRAGMENT, module: frag,
+            p_name: if textured { bgpu_vk.CStrPtr.of(c"textured") } else { bgpu_vk.CStrPtr.of(c"color") },
+        },
+    ]
+    let bindings = [bgpu_vk.VertexInputBindingDescription { binding: 0, stride: 32, input_rate: bgpu_vk.VertexInputRate.VERTEX }]
+    let attributes = [
+        bgpu_vk.VertexInputAttributeDescription { location: 0, format: bgpu_vk.Format.R32G32B32A32_SFLOAT },
+        bgpu_vk.VertexInputAttributeDescription { location: 1, format: bgpu_vk.Format.R32G32B32A32_SFLOAT, offset: 16 },
+    ]
+    let input = bgpu_vk.PipelineVertexInputStateCreateInfo {}
+    input.set_vertex_binding_descriptions(bindings)
+    input.set_vertex_attribute_descriptions(attributes)
+    let assembly = bgpu_vk.PipelineInputAssemblyStateCreateInfo { topology: bgpu_vk.PrimitiveTopology.TRIANGLE_LIST }
+    let views = [bgpu_vk.Viewport { width: DRAW_WIDTH.to_f32(), height: DRAW_HEIGHT.to_f32(), max_depth: 1.0 }]
+    let scissors = [area()]
+    let viewport = bgpu_vk.PipelineViewportStateCreateInfo {}
+    viewport.set_viewports(views)
+    viewport.set_scissors(scissors)
+    let raster = bgpu_vk.PipelineRasterizationStateCreateInfo {
+        polygon_mode: bgpu_vk.PolygonMode.FILL, line_width: 1.0,
+    }
+    let samples = bgpu_vk.PipelineMultisampleStateCreateInfo { rasterization_samples: bgpu_vk.SampleCountFlags.TYPE_1 }
+    let depth = bgpu_vk.PipelineDepthStencilStateCreateInfo {
+        depth_test_enable: 1, depth_write_enable: 1, depth_compare_op: bgpu_vk.CompareOp.LESS,
+    }
+    let states = [bgpu_vk.PipelineColorBlendAttachmentState { color_write_mask: bgpu_vk.ColorComponentFlags { bits: 15 } }]
+    let blend = bgpu_vk.PipelineColorBlendStateCreateInfo {}
+    blend.set_attachments(states)
+    let info = bgpu_vk.GraphicsPipelineCreateInfo {
+        layout, render_pass: pass,
+        p_vertex_input_state: bgpu_vk.At.pipeline_vertex_input_state_create_info(input),
+        p_input_assembly_state: bgpu_vk.At.pipeline_input_assembly_state_create_info(assembly),
+        p_viewport_state: bgpu_vk.At.pipeline_viewport_state_create_info(viewport),
+        p_rasterization_state: bgpu_vk.At.pipeline_rasterization_state_create_info(raster),
+        p_multisample_state: bgpu_vk.At.pipeline_multisample_state_create_info(samples),
+        p_depth_stencil_state: bgpu_vk.At.pipeline_depth_stencil_state_create_info(depth),
+        p_color_blend_state: bgpu_vk.At.pipeline_color_blend_state_create_info(blend),
+    }
+    info.set_stages(stages)
+    let made = [bgpu_vk.Pipeline {}]
+    let _ = d.create_graphics_pipelines(bgpu_vk.PipelineCache {}, [info], mut made)?
+    made[0]
+}
+
+priv fn texture_binding(binding: u32, ty: bgpu_vk.DescriptorType) -> bgpu_vk.DescriptorSetLayoutBinding {
+    bgpu_vk.DescriptorSetLayoutBinding {
+        binding, descriptor_type: ty, descriptor_count: 1, stage_flags: bgpu_vk.ShaderStageFlags.FRAGMENT,
+    }
+}
+
+priv fn bind_texture(d: bgpu_vk.Device, cmd: bgpu_vk.CommandBuffer, layout: bgpu_vk.PipelineLayout,
+                     schema: bgpu_vk.DescriptorSetLayout, pool: bgpu_vk.DescriptorPool, view: bgpu_vk.ImageView,
+                     sampler: bgpu_vk.Sampler) needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+    let schemas = [schema]
+    let alloc = bgpu_vk.DescriptorSetAllocateInfo { descriptor_pool: pool }
+    alloc.set_set_layouts(schemas)
+    let sets = [bgpu_vk.DescriptorSet {}]
+    d.allocate_descriptor_sets(alloc, mut sets)?
+    let images = [bgpu_vk.DescriptorImageInfo { image_view: view, image_layout: bgpu_vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL }]
+    let samplers = [bgpu_vk.DescriptorImageInfo { sampler }]
+    let first = bgpu_vk.WriteDescriptorSet { dst_set: sets[0], dst_binding: 0, descriptor_type: bgpu_vk.DescriptorType.SAMPLED_IMAGE }
+    first.set_image_info(images)
+    let second = bgpu_vk.WriteDescriptorSet { dst_set: sets[0], dst_binding: 1, descriptor_type: bgpu_vk.DescriptorType.SAMPLER }
+    second.set_image_info(samplers)
+    d.update_descriptor_sets([first, second], [])
+    d.cmd_bind_descriptor_sets(cmd, bgpu_vk.PipelineBindPoint.GRAPHICS, layout, 0, sets, [])
+}

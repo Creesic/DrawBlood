@@ -1,0 +1,124 @@
+namespace blood.gpu
+
+priv fn vertex_field(k: Kernel, e: std.meta.Expr, name: str) -> u32 fails { Problem } {
+    if name == "clip" { return 0 }
+    if name == "varying" { return 1 }
+    fail problem(k, e, "expected clip and varying")
+}
+
+priv fn graphics_signature(p: Program, k: Kernel, func: blood.DefFn) fails { Problem } {
+    let vertex = p.stage is .Vertex
+    if func.params.len() != (if vertex { 2u64 } else { 1u64 }) {
+        fail problem(k, func.body, "graphics input count")
+    }
+    for param in func.params {
+        if param.binder is .View { ty } && k.def.types[ty.id] is .Simd { lane: .F32, width: 4 }
+            && !param.default.is_some() { continue }
+        fail problem(k, func.body, "graphics inputs require float4")
+    }
+    let result = k.def.types[func.ret.id]
+    if !vertex {
+        if !(result is .Simd { lane: .F32, width: 4 }) { fail problem(k, func.body, "expected float4 color") }
+        return
+    }
+    if !(result is .Named { def, .. } && target(k, def, func.body)? == 3) {
+        fail problem(k, func.body, "expected VertexOut")
+    }
+    let record = p.items[0].def
+    let .Struct { fields, .. } = record.kind else { fail problem(k, func.body, "expected VertexOut") }
+    if fields.len() != 2 { fail problem(k, func.body, "expected two VertexOut fields") }
+    for j in 0..fields.len() {
+        if vertex_field(k, func.body, fields[j].name)?.to_u64() != j
+            || !(record.types[fields[j].ty.id] is .Simd { lane: .F32, width: 4 }) {
+            fail problem(k, func.body, "invalid VertexOut layout")
+        }
+    }
+}
+
+priv fn location(slot: u32, interpolate: bool) -> Option<bnaga.Binding> {
+    .Some(.Location {
+        location: slot, blend_src: .None, per_primitive: false,
+        interpolation: if interpolate { .Some(.Perspective) } else { .None },
+        sampling: if interpolate { .Some(.Center) } else { .None },
+    })
+}
+
+priv fn texture_call(mut f: bnaga.Function, x: FloatInputs, ix: u64, values: [bnaga.ExprId],
+                     s: bnaga.Span) -> bnaga.ExprId {
+    if ix < 2 {
+        return f.exprs.push(.Derivative {
+            axis: if ix == 0 { .X } else { .Y }, ctrl: .None, expr: values[0],
+        }, s)
+    }
+    let coords: Vec<bnaga.ExprId> = []
+    for vector in values {
+        coords.push(f.exprs.push(.Swizzle { size: .Bi, vector, pattern: bnaga.Pattern { y: .Y } }, s))
+    }
+    f.exprs.push(.ImageSample {
+        image: x.input, sampler: x.aux, coordinate: coords[0], level: .Gradient { x: coords[1], y: coords[2] },
+        gather: .None, array_index: .None, offset: .None, depth_ref: .None, clamp_to_edge: false,
+    }, s)
+}
+
+priv fn lower_graphics(p: Program) -> bnaga.Module fails { Problem } {
+    let last = p.items.len() - 1
+    let k = p.items[last]
+    let .Fn { func } = k.def.kind else { fail Problem { at: 0, why: "expected graphics function" } }
+    graphics_signature(p, k, func)?
+    let vertex = p.stage is .Vertex
+    let m = bnaga.Module {}
+    let f = bnaga.Function {}
+    let s = bnaga.Span {}
+    let vec4 = m.types.insert(.None, .Vector { size: .Quad, scalar: bnaga.F32 }, s)
+    let record = if vertex {
+        m.types.members.push(bnaga.StructMember {
+            name: .Some("clip"), ty: vec4, binding: .Some(.BuiltIn(.Position { invariant: false })), offset: 0,
+        })
+        m.types.members.push(bnaga.StructMember {
+            name: .Some("varying"), ty: vec4, binding: location(0, true), offset: 16,
+        })
+        m.types.insert(.Some("VertexOut"), .Struct { members: bnaga.Run { start: 0, len: 2 }, span: 32 }, s)
+    } else { vec4 }
+    f.result = .Some(bnaga.FunctionResult { ty: record, binding: if vertex { .None } else { location(0, false) } })
+    let frame = Frame { item: last }
+    for i in 0..func.params.len() {
+        f.arguments.push(bnaga.FunctionArgument { name: .None, ty: vec4, binding: location(i.to_u32(), !vertex) })
+        frame.args.push(f.exprs.push(.FunctionArgument(i.to_u32()), s))
+    }
+    let zero = f.exprs.push(.Literal(.F32(0.0f32)), s)
+    let inputs = FloatInputs {
+        zero, vec4, record, literals: float_literals(p, zero, mut f), input: zero, aux: zero,
+        dt: zero, index: zero, count: zero, lanes: [], extra: .None,
+    }
+    if p.sampled {
+        let image = m.types.insert(.None, .Image {
+            dim: .D2, arrayed: false, class: .Sampled { kind: .Float, multi: false },
+        }, s)
+        let sampler = m.types.insert(.None, .Sampler { comparison: false }, s)
+        inputs.input = resource(mut m, mut f, "albedo", image, .Handle)
+        inputs.aux = resource(mut m, mut f, "nearest", sampler, .Handle)
+    }
+    let start = f.exprs.items.len().to_u32()
+    let value = expression(p, inputs, frame, func.body, mut f)?
+    let end = f.exprs.items.len().to_u32()
+    let stmts: Vec<bnaga.Stmt> = []
+    if end > start { stmts.push(.Emit { start, end }) }
+    stmts.push(.Return { value: .Some(value) })
+    f.body.root = block(mut f.body, stmts)
+    m.entry_points.push(bnaga.EntryPoint {
+        name: p.names[last].clone(), stage: p.stage, function: f,
+        workgroup_size: bnaga.WorkgroupSize { x: 0, y: 0, z: 0 },
+        early_depth_test: .None, workgroup_overrides: .None, mesh_info: .None,
+        task_payload: .None, incoming_ray_payload: .None,
+    })
+    m
+}
+
+pub fn compile_graphics(stage: bnaga.ShaderStage) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let p = load_program(false, stage)?
+        let m = lower_graphics(p)?
+        let uses: Vec<u8> = if p.sampled { [bnaga.USE_READ, bnaga.USE_READ] } else { [] }
+        validate_and_emit(m, uses)
+    } catch { e => refuse("kernel.blood byte ${e.at}: ${e.why}") }
+}

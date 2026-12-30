@@ -9,7 +9,7 @@ import tempfile
 
 from frontend import BUILD, compiler
 from probe import BLOOD, LOCK, ROOT, run, sha, verify_bundle
-from verify import check_spv, fixture, require
+from verify import check_graphics, check_spv, fixture, require
 from vulkan import OUT, VECTORS, stage_host, build_host, pack, run_case
 
 DEFAULT = ROOT / "kernels/add_wrap.blood"
@@ -22,8 +22,13 @@ def compile_kernel(tool, base, source, layout, opcode):
     (base / "package.blood").write_text('Package { name: "kernels", src: ".", caps: [] }\n')
     # The stock driver runs the full ownership checks on the very same file.
     run(BLOOD, "check", "--offline", "--no-color", "--db", base.parent / (base.name + "-db"), cwd=base)
-    command = "gpu-float" if layout["math"] == "strict-f32" else "gpu"
-    run(tool, "gpu-group" if "collective" in layout else command, cwd=base)
+    if "stage" in layout:
+        command = "gpu-" + layout["stage"]
+    elif "collective" in layout:
+        command = "gpu-group"
+    else:
+        command = "gpu-float" if layout["math"] == "strict-f32" else "gpu"
+    run(tool, command, cwd=base)
     require(kernel.read_bytes() == source, "kernel changed while compiling")
     spv = base / (layout["entry"] + ".spv")
     asm = spv.with_suffix(".spvasm")
@@ -31,7 +36,11 @@ def compile_kernel(tool, base, source, layout, opcode):
     run("spirv-val", "--target-env", "vulkan1.2", spv)
     run("spirv-dis", "--raw-id", spv, "-o", asm)
     run("spirv-cross", spv, "--reflect", "--output", reflect)
-    check_spv(layout, json.loads(reflect.read_text()), asm.read_text(), opcode)
+    reflection = json.loads(reflect.read_text())
+    if "stage" in layout:
+        check_graphics(layout, reflection, asm.read_text())
+    else:
+        check_spv(layout, reflection, asm.read_text(), opcode)
     files = [spv, asm, reflect, kernel]
     manifest = {**layout, "toolchain": LOCK, "compiler_sha256": sha(tool),
                 "sha256": {file.name: sha(file) for file in files}}

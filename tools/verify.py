@@ -45,6 +45,31 @@ def fixture(path):
     }
 
 
+def check_graphics(layout, reflection, asm):
+    stage = layout["stage"]
+    mode = {"vertex": "vert", "fragment": "frag"}[stage]
+    require(reflection["entryPoints"] == [dict(name=layout["entry"], mode=mode)]
+            and re.findall(r"OpCapability (\w+)", asm) == ["Shader"]
+            and "; Version: 1.5" in asm, "graphics stage or profile")
+    for direction in ("inputs", "outputs"):
+        slots = sorted((a["location"], a["type"]) for a in reflection[direction])
+        require(slots == list(enumerate(layout[direction])), f"graphics {direction} mismatch")
+    require(not any(token in asm for token in (" NoPerspective", " Flat", " Centroid", " Sample\n")),
+            "expected perspective interpolation at pixel centers")
+    if stage == "vertex":
+        require("BuiltIn Position" in asm and "OpDPd" not in asm, "missing vertex position or illegal derivative")
+    else:
+        require("OriginUpperLeft" in asm, "fragment origin")
+    bindings = [(a["set"], a["binding"], a["type"]) for key in ("separate_images", "separate_samplers")
+                for a in reflection.get(key, [])]
+    require(bindings == [(0, i, ty) for i, ty in enumerate(layout["resources"])]
+            and asm.count(" DescriptorSet ") == len(bindings), "texture or sampler mismatch")
+    if bindings:
+        require(stage == "fragment" and asm.count("OpDPdx") == asm.count("OpDPdy") == 1
+                and asm.count("OpImageSampleExplicitLod") == 1 and " Grad " in asm,
+                "expected explicit texture gradients")
+
+
 def check_collective(spec, asm):
     """Check actual workgroup allocation, reconvergence, scopes and semantics."""
     constants = {key: int(v) for key, v in re.findall(r"(%\d+) = OpConstant %\d+ (\d+)", asm)}

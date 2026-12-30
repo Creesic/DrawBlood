@@ -16,7 +16,7 @@ fn emit(m: bnaga.Module, info: bnaga.ModuleInfo) -> u8 needs { std.sys.Stdio, st
         })
     }
     let name = m.entry_points[0].name
-    let entry = bnaga.EntryPointName { stage: .Compute, name: name.clone() }
+    let entry = bnaga.EntryPointName { stage: m.entry_points[0].stage, name: name.clone() }
     let words = try { bnaga.spv.write(m, info, move o, .Some(entry))? }
         catch { e => return refuse(e.text()) }
     let bytes = Vec.with_capacity<u8>(words.len() * 4)

@@ -1,0 +1,7 @@
+namespace kernels
+
+// Stage intrinsics. These signatures let the stock checker type-check the
+// fragment entry. Only the GPU has quad derivatives and a bound sampler.
+fn ddx(v: simd<f32, 4>) -> simd<f32, 4> { v }
+fn ddy(v: simd<f32, 4>) -> simd<f32, 4> { v }
+fn sample_grad(uv: simd<f32, 4>, dx: simd<f32, 4>, dy: simd<f32, 4>) -> simd<f32, 4> { uv }

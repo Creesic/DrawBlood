@@ -1,0 +1,11 @@
+namespace kernels
+
+pub struct VertexOut {
+    clip: simd<f32, 4>
+    varying: simd<f32, 4>
+}
+
+/// @gpu(vertex)
+pub fn mesh(position: simd<f32, 4>, attribute: simd<f32, 4>) -> VertexOut {
+    VertexOut { clip: position, varying: attribute }
+}

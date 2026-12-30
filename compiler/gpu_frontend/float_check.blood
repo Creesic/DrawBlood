@@ -6,6 +6,8 @@ priv struct Program {
     items: Vec<Kernel> = []
     names: Vec<str> = []
     particle: Option<u64> = .None
+    stage: bnaga.ShaderStage = .Compute
+    sampled: bool = false
 }
 
 priv fn bind_gpu(mut names: blood.Names, name: str, index: u64) -> blood.Hash {
@@ -15,7 +17,7 @@ priv fn bind_gpu(mut names: blood.Names, name: str, index: u64) -> blood.Hash {
     h
 }
 
-priv fn resolve_program(source: str, cooperative: bool) -> Program fails { Problem, blood.Rejected, blood.Unsupported } {
+priv fn resolve_program(source: str, cooperative: bool, stage: bnaga.ShaderStage) -> Program fails { Problem, blood.Rejected, blood.Unsupported } {
     let tree = blood.parse(source)?
     if tree.ns != "kernels" || tree.items.len() == 0 || tree.scopes.len() != 0 {
         fail Problem { at: 0, why: "expected one kernels namespace" }
@@ -25,12 +27,24 @@ priv fn resolve_program(source: str, cooperative: bool) -> Program fails { Probl
         fail Problem { at: 0, why: "expected the fixed workgroup prelude and one entry" }
     }
     let entry = tree.items[last]
-    if tree.docs.len() != 1 || !tree.docs[0].text.contains("@gpu(compute, workgroup: 64)")
+    let marker = match stage {
+        .Vertex => "@gpu(vertex)"
+        .Fragment => "@gpu(fragment)"
+        _ => "@gpu(compute, workgroup: 64)"
+    }
+    if tree.docs.len() != 1 || !tree.docs[0].text.contains(marker)
         || tree.docs[0].target != entry.head {
-        fail Problem { at: entry.head, why: "expected /// @gpu(compute, workgroup: 64) on final function" }
+        fail Problem { at: entry.head, why: "expected /// $marker on final function" }
+    }
+    if !(stage is .Compute) && tree.docs[0].text.trim() != "/// $marker" {
+        fail Problem { at: entry.head, why: "expected a single graphics stage" }
     }
     let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: [] }
-    let program = Program {}
+    let sampled = source.starts_with(TEXTURE_OPS)
+    if sampled && !(stage is .Fragment) {
+        fail Problem { at: entry.head, why: "texture gradients require a fragment stage" }
+    }
+    let program = Program { stage, sampled }
     let env = blood.Sigs.empty()
     let spaces: Vec<Option<str>> = []
     // Signature-only prelude for the closed checker. The stock driver also
@@ -51,7 +65,8 @@ priv fn resolve_program(source: str, cooperative: bool) -> Program fails { Probl
             fail Problem { at: item.head, why: "unsupported kernel attributes, contracts or generics" }
         }
         match item.kind {
-            .Struct { .. } if i == 0 && item.name == "Particle" => { program.particle = .Some(i) }
+            .Struct { .. } if i == 0 && item.name == "Particle" && stage is .Compute => { program.particle = .Some(i) }
+            .Struct { .. } if i == 0 && item.name == "VertexOut" && stage is .Vertex => {}
             .Fn { generics, needs_row: .None, fails_row: .None, .. } if generics.len() == 0 => {}
             _ => fail Problem { at: item.head, why: "expected a pure function or Particle record" }
         }
@@ -90,10 +105,10 @@ priv fn target(k: Kernel, ref_id: std.meta.Def, e: std.meta.Expr) -> u64 fails {
     k.def.slots[slot.to_u64()].target.a - 1
 }
 
-priv fn load_program(cooperative: bool) -> Program needs { std.sys.Fs } fails { Problem } {
+priv fn load_program(cooperative: bool, stage: bnaga.ShaderStage = .Compute) -> Program needs { std.sys.Fs } fails { Problem } {
     try {
         let bytes = std.sys.Fs.read("kernel.blood")?
-        resolve_program(std.text.from_utf8_slice(bytes)?, cooperative)?
+        resolve_program(std.text.from_utf8_slice(bytes)?, cooperative, stage)?
     } catch {
         Problem { at, why } => fail Problem { at, why }
         std.sys.IoError { .. } => fail Problem { at: 0, why: "cannot read kernel.blood" }

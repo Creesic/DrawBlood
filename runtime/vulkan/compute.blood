@@ -28,9 +28,9 @@ priv fn pipeline_for(d: bgpu_vk.Device, layout: bgpu_vk.PipelineLayout, pass: Pa
 }
 
 @derive(Copy)
-priv struct Session { mapped: bgpu_vk.Ptr, queries: bgpu_vk.QueryPool }
+priv struct Session { mapped: bgpu_vk.Ptr, queries: bgpu_vk.QueryPool, props: bgpu_vk.PhysicalDeviceMemoryProperties }
 
-priv fn dispatch(d: bgpu_vk.Device, family: u32, buffer: bgpu_vk.Buffer, passes: [Pass], count: u64, groups: u32, mapped: bgpu_vk.Ptr)
+priv fn dispatch(d: bgpu_vk.Device, family: u32, buffer: bgpu_vk.Buffer, passes: [Pass], count: u64, groups: u32, mapped: bgpu_vk.Ptr, props: bgpu_vk.PhysicalDeviceMemoryProperties)
     needs { bgpu_vk.Driver, std.sys.Stdio, std.sys.Fs } fails { bgpu_vk.Error, Unavailable, std.sys.IoError } {
     let pool = d.create_command_pool(bgpu_vk.CommandPoolCreateInfo { queue_family_index: family })?
     defer d.destroy_command_pool(pool)
@@ -57,7 +57,7 @@ priv fn dispatch(d: bgpu_vk.Device, family: u32, buffer: bgpu_vk.Buffer, passes:
         d.cmd_reset_query_pool(cmd, queries, 0, 2)
         d.cmd_write_timestamp(cmd, bgpu_vk.PipelineStageFlags.TOP_OF_PIPE, queries, 0)
     }
-    record_pass(d, family, buffer, passes, count, groups, cmd, 0, Session { mapped, queries })?
+    record_pass(d, family, buffer, passes, count, groups, cmd, 0, Session { mapped, queries, props })?
 }
 
 priv fn replay(d: bgpu_vk.Device, family: u32, cmd: bgpu_vk.CommandBuffer, session: Session)
@@ -162,6 +162,8 @@ priv fn record_pass(d: bgpu_vk.Device, family: u32, buffer: bgpu_vk.Buffer, pass
     std.sys.Stdio.eprintln("DISPATCH|$step|$groups")
     if step + 1 < passes.len() {
         record_pass(d, family, buffer, passes, count, groups, cmd, step + 1, session)?
+    } else if GRAPHICS {
+        draw(d, family, cmd, session, buffer, count.to_u32())?
     } else { replay(d, family, cmd, session)? }
 }
 
@@ -170,6 +172,9 @@ priv fn record_pass(d: bgpu_vk.Device, family: u32, buffer: bgpu_vk.Buffer, pass
 fn compute(d: bgpu_vk.Device, family: u32, props: bgpu_vk.PhysicalDeviceMemoryProperties,
            passes: [Pass], upload: [u8], count: u64, groups: u32) -> Vec<u8> needs { bgpu_vk.Driver, std.sys.Stdio, std.sys.Fs } fails { bgpu_vk.Error, Unavailable, std.sys.IoError } {
     let usage = bgpu_vk.BufferUsageFlags.STORAGE_BUFFER.or(bgpu_vk.BufferUsageFlags.UNIFORM_BUFFER)
+    if GRAPHICS {
+        usage = usage.or(bgpu_vk.BufferUsageFlags.VERTEX_BUFFER).or(bgpu_vk.BufferUsageFlags.TRANSFER_SRC).or(bgpu_vk.BufferUsageFlags.TRANSFER_DST)
+    }
     let buffer = d.create_buffer(bgpu_vk.BufferCreateInfo { size: TOTAL_BYTES, usage })?
     defer d.destroy_buffer(buffer)
     let req = d.get_buffer_memory_requirements(buffer)
@@ -184,7 +189,7 @@ fn compute(d: bgpu_vk.Device, family: u32, props: bgpu_vk.PhysicalDeviceMemoryPr
         let mapped = d.map_memory(memory, 0, bgpu_vk.WHOLE_SIZE, bgpu_vk.MemoryMapFlags {})?
         defer d.unmap_memory(memory)
         mapped.upload_u8(upload)
-        if groups != 0 { dispatch(d, family, buffer, passes, count, groups, mapped)? }
+        if groups != 0 { dispatch(d, family, buffer, passes, count, groups, mapped, props)? }
         let result = Vec.filled(TOTAL_BYTES, 0u8)
         mapped.download_u8(mut result)
         std.sys.Stdio.eprintln("READBACK|$TOTAL_BYTES")
