@@ -9,6 +9,7 @@ fn emit(m: bnaga.Module, info: bnaga.ModuleInfo) -> u8 needs { std.sys.Stdio, st
         task_dispatch_limits: .None, int_div_checks: true, source: .None,
     }
     for g in m.globals {
+        if g.space is .WorkGroup { continue }
         let .Some(slot) = g.binding else { return refuse("missing binding") }
         o.bindings.push(bnaga.spv.Remapping {
             from: slot, to: bnaga.spv.BindingTarget { descriptor_set: slot.group, binding: slot.binding },

@@ -45,6 +45,60 @@ def fixture(path):
     }
 
 
+def check_collective(spec, asm):
+    """Check actual workgroup allocation, reconvergence, scopes and semantics."""
+    constants = {key: int(v) for key, v in re.findall(r"(%\d+) = OpConstant %\d+ (\d+)", asm)}
+    pointers = dict(re.findall(r"(%\d+) = OpTypePointer Workgroup (%\d+)", asm))
+    arrays = dict(re.findall(r"(%\d+) = OpTypeArray %\d+ (%\d+)", asm))
+    shared = re.findall(r"OpVariable (%\d+) Workgroup", asm)
+    require(len(shared) == int(spec["shared_bytes"] != 0), "missing or unexpected shared tile")
+    if shared:
+        extent = constants.get(arrays.get(pointers.get(shared[0])))
+        require(extent is not None and extent*4 == spec["shared_bytes"]
+                and "BuiltIn LocalInvocationIndex" in asm, "shared memory layout")
+    # Follow binding 0 through the block wrapper. There must be one indexed
+    # input load, inside the true branch of the first (id < count) comparison.
+    src, = re.findall(r"OpDecorate (%\d+) Binding 0\b", asm)
+    data, = re.findall(rf"(%\d+) = OpAccessChain %\d+ {src} %\d+", asm)
+    ptr, = re.findall(rf"(%\d+) = OpAccessChain %\d+ {data} %\d+", asm)
+    active = re.findall(r"(%\d+) = OpULessThan ", asm)
+    require(active, "missing count guard")
+    label, = re.findall(rf"OpBranchConditional {active[0]} (%\d+) %\d+", asm)
+    body = asm.split(f"{label} = OpLabel", 1)[-1].split("OpBranch", 1)[0]
+    load = rf"OpLoad %\d+ {ptr}\b"
+    require(len(re.findall(load, asm)) == 1 and re.search(load, body)
+            and f"{ptr} = OpAccessChain" in body, "unguarded workgroup input")
+    barriers = re.findall(r"OpControlBarrier (%\d+) (%\d+) (%\d+)", asm)
+    require(len(barriers) == spec["barriers"] and all(
+        tuple(constants.get(v) for v in barrier) == (2, 2, 0x108) for barrier in barriers),
+        "expected workgroup acquire-release synchronization")
+    # Structured branches must merge before any subsequent barrier.
+    merges = []
+    for line in asm.splitlines():
+        fields = line.split()
+        if "OpSelectionMerge" in fields:
+            merges.append(fields[1])
+        elif "OpLabel" in fields and merges and fields[0] == merges[-1]:
+            merges.pop()
+        elif "OpControlBarrier" in fields:
+            require(not merges, "barrier inside divergent control flow")
+    require(not merges and asm.count("OpReturn") == 1, "early exit or incomplete merge")
+    scope = spec["scope"]
+    add = re.findall(r"OpAtomicIAdd %\d+ %\d+ (%\d+) (%\d+)", asm)
+    require(len(add) == int(scope != "none"), "atomic add count")
+    if add:
+        require((constants.get(add[0][0]), constants.get(add[0][1])) ==
+                ({"device": 1, "workgroup": 2}[scope], 0), "incorrect atomic scope or semantics")
+    for op in (r"OpAtomicStore %\d+", r"OpAtomicLoad %\d+ %\d+"):
+        accesses = re.findall(op + r" (%\d+) (%\d+)", asm)
+        require(len(accesses) == int(spec["local_counter"]) and all(
+            (constants.get(s), constants.get(m)) == (2, 0) for s, m in accesses),
+            "shared atomic initialization or readback")
+    if spec["tree"]:
+        require(asm.count("OpIAdd") == 12 and asm.count("OpBranchConditional") == 8,
+                "expected six pairwise reduction stages")
+
+
 def check_spv(layout, reflection, asm, opcode="OpIAdd"):
     entry, = reflection["entryPoints"]
     require(entry["name"] == layout["entry"] and entry["mode"] == "comp"
@@ -76,6 +130,9 @@ def check_spv(layout, reflection, asm, opcode="OpIAdd"):
                     and item.get("readonly", False) == (spec["access"] == "read"), "storage ABI")
     require(re.findall(r"OpCapability (\w+)", asm) == ["Shader"]
             and "BuiltIn GlobalInvocationId" in asm and "; Version: 1.5" in asm, "SPIR-V profile")
+    if "collective" in layout:
+        check_collective(layout["collective"], asm)
+        return
     # Count and gid must be the only loads before the unsigned branch.
     before, after = asm.split("OpBranchConditional")
     condition, active, merge = after.splitlines()[0].split()

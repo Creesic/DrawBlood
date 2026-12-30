@@ -22,7 +22,8 @@ def compile_kernel(tool, base, source, layout, opcode):
     (base / "package.blood").write_text('Package { name: "kernels", src: ".", caps: [] }\n')
     # The stock driver runs the full ownership checks on the very same file.
     run(BLOOD, "check", "--offline", "--no-color", "--db", base.parent / (base.name + "-db"), cwd=base)
-    run(tool, "gpu-float" if layout["math"] == "strict-f32" else "gpu", cwd=base)
+    command = "gpu-float" if layout["math"] == "strict-f32" else "gpu"
+    run(tool, "gpu-group" if "collective" in layout else command, cwd=base)
     require(kernel.read_bytes() == source, "kernel changed while compiling")
     spv = base / (layout["entry"] + ".spv")
     asm = spv.with_suffix(".spvasm")

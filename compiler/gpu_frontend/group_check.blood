@@ -1,0 +1,120 @@
+namespace blood.gpu
+
+// A restricted phase language keeps control barriers at entry scope and
+// statically checks every cross-lane read against the preceding write set.
+@derive(Copy)
+priv enum Phase { Fill, Reset, LocalAdd, GlobalAdd, Barrier, Fold(u32), Publish(bool) }
+
+@derive(Copy)
+priv struct Step { op: Phase, site: bnaga.Span }
+
+priv fn group_signature(k: Kernel, func: blood.DefFn) fails { Problem } {
+    if func.params.len() != 7 || !(k.def.types[func.ret.id] is .Unit) {
+        fail problem(k, func.body, "expected (id, lane, group, input, mut output, count, mut tile)")
+    }
+    for j in 0..7 {
+        let param = func.params[j]
+        let ty = match param.binder {
+            .Mut { ty } if j == 4 || j == 6 => ty
+            .View { ty } if j != 4 && j != 6 => ty
+            _ => fail problem(k, func.body, "only output and shared tile must be mutable")
+        }
+        let scalar = if j == 3 || j == 4 || j == 6 {
+            let .Slice { elem } = k.def.types[ty.id] else { fail problem(k, func.body, "expected slice") }
+            elem
+        } else { ty }
+        if param.default.is_some() || !(k.def.types[scalar.id] is .Scalar { kind: .U32 }) {
+            fail problem(k, func.body, "workgroup operations require u32")
+        }
+    }
+}
+
+priv fn arg_is(k: Kernel, e: std.meta.Expr, slot: u32) -> bool {
+    if k.def.exprs[e.id] is .Param { index } { return index == slot }
+    false
+}
+
+priv fn zero_word(k: Kernel, e: std.meta.Expr) -> bool {
+    k.def.exprs[e.id] is .Lit { lit: .U32 { value: 0 } }
+}
+
+priv fn cell(k: Kernel, e: std.meta.Expr, slot: u32, ix: u32) -> bool {
+    if k.def.exprs[e.id] is .Index { base, index } && arg_is(k, base, slot) {
+        return if ix == 7 { zero_word(k, index) } else { arg_is(k, index, ix) }
+    }
+    false
+}
+
+priv fn phase(k: Kernel, e: std.meta.Expr) -> Phase fails { Problem } {
+    let d = k.def
+    if d.exprs[e.id] is .Call { callee, args, .. } {
+        let id = target(k, callee, e)?
+        if id == 3 && args.len() == 0 { return .Barrier }
+        if id == 5 && args.len() == 3 && arg_is(k, args[0].value, 6) && arg_is(k, args[1].value, 1)
+            && d.exprs[args[2].value.id] is .Lit { lit: .U32 { value } } { return .Fold(value) }
+        fail problem(k, e, "expected uniform barrier or constant fold")
+    }
+    let .If { cond, then_branch, else_branch } = d.exprs[e.id] else {
+        fail problem(k, e, "unsupported workgroup statement")
+    }
+    let .Binary { op: .Lt, lhs, rhs } = d.exprs[cond.id] else { fail problem(k, cond, "unsafe lane guard") }
+    let active = arg_is(k, lhs, 0) && arg_is(k, rhs, 5)
+    let leader = arg_is(k, lhs, 1) && (d.exprs[rhs.id] is .Lit { lit: .U32 { value: 1 } })
+    let body = single(k, then_branch)?
+    let empty = d.exprs[else_branch.id] is .Lit { lit: .Unit }
+    if d.exprs[body.id] is .Call { callee, args, .. } {
+        let id = target(k, callee, body)?
+        if id == 3 { fail problem(k, body, "divergent workgroup barrier") }
+        if id == 4 && args.len() == 2 && empty {
+            if active && cell(k, args[1].value, 3, 0) {
+                if arg_is(k, args[0].value, 4) { return .GlobalAdd }
+                if arg_is(k, args[0].value, 6) { return .LocalAdd }
+            }
+            if leader && arg_is(k, args[0].value, 4) && cell(k, args[1].value, 6, 7) { return .Publish(true) }
+        }
+        fail problem(k, body, "unsafe atomic or conditional collective")
+    }
+    if d.exprs[body.id] is .Assign { place, value } {
+        if leader && empty && cell(k, place, 6, 7) && zero_word(k, value) { return .Reset }
+        if leader && empty && cell(k, place, 4, 2) && cell(k, value, 6, 7) { return .Publish(false) }
+        if active && cell(k, place, 6, 1) && cell(k, value, 3, 0) && !empty {
+            let other = single(k, else_branch)?
+            if d.exprs[other.id] is .Assign { place: dst, value: v } && cell(k, dst, 6, 1) && zero_word(k, v) {
+                return .Fill
+            }
+        }
+    }
+    fail problem(k, body, "unsafe shared access or missing zero padding")
+}
+
+priv fn group_steps(k: Kernel) -> Vec<Step> fails { Problem } {
+    let .Fn { func } = k.def.kind else { fail Problem { at: 0, why: "expected compute function" } }
+    group_signature(k, func)?
+    let exprs: Vec<std.meta.Expr> = []
+    if k.def.exprs[func.body.id] is .Block { stmts, has_tail, tail } {
+        for stmt in stmts { exprs.push(stmt) }
+        if has_tail { exprs.push(tail) }
+    } else { exprs.push(func.body) }
+    let steps: Vec<Step> = []
+    let width = 0u32
+    let pending = false
+    let done = false
+    for e in exprs {
+        let op = phase(k, e)?
+        if done { fail problem(k, e, "work after publication") }
+        if pending && !(op is .Barrier) { fail problem(k, e, "missing workgroup barrier") }
+        match op {
+            .GlobalAdd if steps.len() == 0 => { done = true }
+            .Fill if steps.len() == 0 => { width = 64; pending = true }
+            .Reset if steps.len() == 0 => { width = 0; pending = true }
+            .Barrier if pending => { pending = false }
+            .LocalAdd if steps.len() == 2 && width == 0 => { width = 1; pending = true }
+            .Fold(n) if width > 1 && n == width / 2 => { width = n; pending = true }
+            .Publish(_) if width == 1 => { done = true }
+            _ => fail problem(k, e, "unsafe reduction width or phase order")
+        }
+        steps.push(Step { op, site: span(k, e) })
+    }
+    if !done { fail problem(k, func.body, "incomplete reduction") }
+    steps
+}

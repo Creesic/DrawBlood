@@ -40,11 +40,20 @@ priv fn dispatch(d: bgpu_vk.Device, family: u32, buffer: bgpu_vk.Buffer, passes:
     }, mut list)?
     let cmd = list[0]
     d.begin_command_buffer(cmd, bgpu_vk.CommandBufferBeginInfo {})?
-    let queries = if MOTION {
+    let queries = if PROFILE {
         d.create_query_pool(bgpu_vk.QueryPoolCreateInfo { query_type: bgpu_vk.QueryType.TIMESTAMP, query_count: 2 })?
     } else { bgpu_vk.QueryPool {} }
     defer d.destroy_query_pool(queries)
-    if MOTION {
+    if ACCUMULATE {
+        // Repeated dispatches read and modify the same storage counter.
+        let dependency = bgpu_vk.MemoryBarrier {
+            src_access_mask: bgpu_vk.AccessFlags.SHADER_WRITE,
+            dst_access_mask: bgpu_vk.AccessFlags.SHADER_READ.or(bgpu_vk.AccessFlags.SHADER_WRITE),
+        }
+        d.cmd_pipeline_barrier(cmd, bgpu_vk.PipelineStageFlags.COMPUTE_SHADER,
+            bgpu_vk.PipelineStageFlags.COMPUTE_SHADER, bgpu_vk.DependencyFlags {}, [dependency], [], [])
+    }
+    if PROFILE {
         d.cmd_reset_query_pool(cmd, queries, 0, 2)
         d.cmd_write_timestamp(cmd, bgpu_vk.PipelineStageFlags.TOP_OF_PIPE, queries, 0)
     }
@@ -53,7 +62,7 @@ priv fn dispatch(d: bgpu_vk.Device, family: u32, buffer: bgpu_vk.Buffer, passes:
 
 priv fn replay(d: bgpu_vk.Device, family: u32, cmd: bgpu_vk.CommandBuffer, session: Session)
     needs { bgpu_vk.Driver, std.sys.Stdio, std.sys.Fs } fails { bgpu_vk.Error, Unavailable, std.sys.IoError } {
-    if MOTION { d.cmd_write_timestamp(cmd, bgpu_vk.PipelineStageFlags.BOTTOM_OF_PIPE, session.queries, 1) }
+    if PROFILE { d.cmd_write_timestamp(cmd, bgpu_vk.PipelineStageFlags.BOTTOM_OF_PIPE, session.queries, 1) }
     let host = bgpu_vk.MemoryBarrier {
         src_access_mask: bgpu_vk.AccessFlags.SHADER_WRITE, dst_access_mask: bgpu_vk.AccessFlags.HOST_READ,
     }
@@ -68,8 +77,8 @@ priv fn replay(d: bgpu_vk.Device, family: u32, cmd: bgpu_vk.CommandBuffer, sessi
     let queue = d.get_device_queue(family, 0)
     let submits = [submit]
     let fences = [fence]
-    if MOTION {
-        run_motion(d, session, queue, submits, fences)?
+    if PROFILE {
+        run_profile(d, session, queue, submits, fences)?
         bgpu_vk.keep(list)
         return
     }
@@ -111,7 +120,7 @@ priv fn record_pass(d: bgpu_vk.Device, family: u32, buffer: bgpu_vk.Buffer, pass
     let start = std.perf.now_ns()
     let pipeline = pipeline_for(d, layout, pass)?
     defer d.destroy_pipeline(pipeline)
-    if MOTION { std.sys.Stdio.eprintln("PIPELINE_NS|${std.perf.now_ns() - start}") }
+    if PROFILE { std.sys.Stdio.eprintln("PIPELINE_NS|${std.perf.now_ns() - start}") }
     let sizes = [
         bgpu_vk.DescriptorPoolSize { ty: descriptor(0), descriptor_count: pass.slots.len().to_u32() - 1 },
         bgpu_vk.DescriptorPoolSize { ty: descriptor(UNIFORM.to_u64()), descriptor_count: 1 },
@@ -126,7 +135,9 @@ priv fn record_pass(d: bgpu_vk.Device, family: u32, buffer: bgpu_vk.Buffer, pass
     d.allocate_descriptor_sets(alloc, mut sets)?
     for binding in 0..pass.slots.len() {
         let i = pass.slots[binding]
-        let size = if i == UNIFORM.to_u64() { 16u64 } else { count * STRIDES[i] }
+        let size = if i == UNIFORM.to_u64() { 16u64 }
+            else if COLLECTIVE && i == 1 { if ACCUMULATE { 4u64 } else { groups.to_u64() * 4 } }
+            else { count * STRIDES[i] }
         let view_info = [bgpu_vk.DescriptorBufferInfo { buffer, offset: OFFSETS[i], range: size }]
         let write = bgpu_vk.WriteDescriptorSet {
             dst_set: sets[0], dst_binding: binding.to_u32(), descriptor_type: descriptor(i),

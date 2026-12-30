@@ -1,0 +1,4 @@
+/// @gpu(compute, workgroup: 64)
+pub fn direct(i: u32, lane: u32, group: u32, src: [u32], mut dst: [u32], count: u32, mut tile: [u32]) {
+    if i < count { atomic_add(mut dst, src[i]) }
+}

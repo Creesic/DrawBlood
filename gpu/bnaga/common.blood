@@ -85,7 +85,7 @@ fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-fn validate_and_emit(m: bnaga.Module) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+fn validate_and_emit(m: bnaga.Module, uses: Vec<u8> = []) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let info = try {
         bnaga.validate(m, bnaga.ValidationOptions {
             flags: bnaga.CHECK_ALL, capabilities: 0,
@@ -95,6 +95,8 @@ fn validate_and_emit(m: bnaga.Module) -> u8 needs { std.sys.Stdio, std.sys.Fs } 
     } catch { e => return refuse(std.text.join(e.chain, ": ")) }
     let expected: Vec<u8> = if m.globals.len() == 3 { [bnaga.USE_READ, bnaga.USE_WRITE, bnaga.USE_READ] }
         else { [bnaga.USE_READ, bnaga.USE_READ, bnaga.USE_WRITE, bnaga.USE_READ] }
-    if info.entry_points[0].global_uses != expected { return refuse("invalid resource use") }
+    if uses.len() > 0 {
+        if info.entry_points[0].global_uses != uses { return refuse("invalid workgroup resource use") }
+    } else if info.entry_points[0].global_uses != expected { return refuse("invalid resource use") }
     emit(m, info)
 }

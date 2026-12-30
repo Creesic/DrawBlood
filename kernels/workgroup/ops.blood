@@ -1,0 +1,15 @@
+namespace kernels
+
+// Compiler intrinsics. The serial definitions model a single phase only.
+// A CPU oracle must run all lanes in a phase before entering the next one.
+fn workgroup_barrier() {}
+
+@overflow(wrap)
+fn atomic_add(mut words: [u32], value: u32) {
+    words[0] = words[0] + value
+}
+
+@overflow(wrap)
+fn fold(mut tile: [u32], lane: u32, width: u32) {
+    if lane < width { tile[lane] = tile[lane] + tile[lane + width] }
+}

@@ -1,9 +1,48 @@
 # DrawBlood
 
 DrawBlood compiles a restricted Blood compute function into SPIR-V 1.5
-for Vulkan 1.2. The Windows suite runs the same source on the CPU and
-RTX 4090. Metal source generation is covered by the separate hand-built
+for Vulkan 1.2. The Windows suite checks RTX 4090 results against CPU
+references. Metal source generation is covered by the separate hand-built
 Phase 0 test. Neither path uses WGSL.
+
+## Phase 6 · Workgroup reductions and atomics
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase6.ps1
+~~~
+
+The [workgroup kernels](kernels/workgroup) use 64 lanes. The launcher
+combines `ops.blood` with one entry at a time and checks the complete
+source with stock Blood. The GPU compiler recognizes the prelude's
+resolved functions and checks the order of shared reads, writes and
+barriers before lowering them to SPIR-V.
+
+| Entry | Shared bytes | Barriers | Result |
+| --- | ---: | ---: | --- |
+| `tree` | 256 | 7 | One sum per group from six pairwise folds |
+| `local_sum` | 4 | 2 | One sum per group using a shared atomic counter |
+| `direct` | 0 | 0 | One device counter updated by each active lane |
+| `combined` | 256 | 7 | One device counter updated by each group's leader after the folds |
+
+The supported operations are wrapping `u32` sums, relaxed atomic adds
+and workgroup acquire-release barriers. The shared counter also uses an
+atomic store and load. Inactive lanes participate in every barrier and
+contribute zero. The compiler rejects divergent barriers, missing
+synchronization, unsafe indexing and invalid fold widths. The runtime
+checks the compute queue, workgroup limits and storage ranges. These
+operations use core Vulkan 1.2 features and assume no subgroup width.
+
+The [suite](tools/group_gpu.py) compares all bytes against independent
+integer sums for 0, 1, 63, 64, 65, 257 and 65,537 inputs. Zero skips
+dispatch. Device counters start at `0xfffffffd` and accumulate across
+all replays. Per-group outputs are overwritten each time. The suite
+also compares the two implementations of each result byte for byte.
+
+By default `-Replays 111` includes 10 warmups and 101 measured runs.
+Vulkan timestamps bracket each dispatch with synchronization validation
+enabled. The printed `workgroup` directory contains results, source,
+shader bundles and validation logs. The report points to the raw timings
+and readbacks in the work directory.
 
 ## Phase 5 · Replay Buddy on Vulkan
 

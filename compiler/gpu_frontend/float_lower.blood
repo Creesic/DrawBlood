@@ -146,7 +146,7 @@ priv fn lower_float(p: Program) -> bnaga.Module fails { Problem } {
 
 pub fn compile_float() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     try {
-        let p = load_float()?
+        let p = load_program(false)?
         let m = lower_float(p)?
         validate_and_emit(m)
     } catch { e => refuse("kernel.blood byte ${e.at}: ${e.why}") }

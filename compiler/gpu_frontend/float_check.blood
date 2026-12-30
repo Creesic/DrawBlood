@@ -15,12 +15,15 @@ priv fn bind_gpu(mut names: blood.Names, name: str, index: u64) -> blood.Hash {
     h
 }
 
-priv fn resolve_float(source: str) -> Program fails { Problem, blood.Rejected, blood.Unsupported } {
+priv fn resolve_program(source: str, cooperative: bool) -> Program fails { Problem, blood.Rejected, blood.Unsupported } {
     let tree = blood.parse(source)?
     if tree.ns != "kernels" || tree.items.len() == 0 || tree.scopes.len() != 0 {
         fail Problem { at: 0, why: "expected one kernels namespace" }
     }
     let last = tree.items.len() - 1
+    if cooperative && (last != 3 || !source.starts_with(GROUP_OPS)) {
+        fail Problem { at: 0, why: "expected the fixed workgroup prelude and one entry" }
+    }
     let entry = tree.items[last]
     if tree.docs.len() != 1 || !tree.docs[0].text.contains("@gpu(compute, workgroup: 64)")
         || tree.docs[0].target != entry.head {
@@ -44,7 +47,7 @@ priv fn resolve_float(source: str) -> Program fails { Problem, blood.Rejected, b
     }
     for i in 0..tree.items.len() {
         let item = tree.items[i]
-        if item.attrs.len() != 0 || item.contracts.len() != 0 || item.generics.len() != 0 {
+        if (item.attrs.len() != 0 && !(cooperative && i < last)) || item.contracts.len() != 0 || item.generics.len() != 0 {
             fail Problem { at: item.head, why: "unsupported kernel attributes, contracts or generics" }
         }
         match item.kind {
@@ -87,10 +90,10 @@ priv fn target(k: Kernel, ref_id: std.meta.Def, e: std.meta.Expr) -> u64 fails {
     k.def.slots[slot.to_u64()].target.a - 1
 }
 
-priv fn load_float() -> Program needs { std.sys.Fs } fails { Problem } {
+priv fn load_program(cooperative: bool) -> Program needs { std.sys.Fs } fails { Problem } {
     try {
         let bytes = std.sys.Fs.read("kernel.blood")?
-        resolve_float(std.text.from_utf8_slice(bytes)?)?
+        resolve_program(std.text.from_utf8_slice(bytes)?, cooperative)?
     } catch {
         Problem { at, why } => fail Problem { at, why }
         std.sys.IoError { .. } => fail Problem { at: 0, why: "cannot read kernel.blood" }

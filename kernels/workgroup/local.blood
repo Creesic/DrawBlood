@@ -1,0 +1,8 @@
+/// @gpu(compute, workgroup: 64)
+pub fn local_sum(i: u32, lane: u32, group: u32, src: [u32], mut dst: [u32], count: u32, mut tile: [u32]) {
+    if lane < 1u32 { tile[0u32] = 0u32 }
+    workgroup_barrier()
+    if i < count { atomic_add(mut tile, src[i]) }
+    workgroup_barrier()
+    if lane < 1u32 { dst[group] = tile[0u32] }
+}

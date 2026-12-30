@@ -1,0 +1,18 @@
+/// @gpu(compute, workgroup: 64)
+pub fn tree(i: u32, lane: u32, group: u32, src: [u32], mut dst: [u32], count: u32, mut tile: [u32]) {
+    if i < count { tile[lane] = src[i] } else { tile[lane] = 0u32 }
+    workgroup_barrier()
+    fold(mut tile, lane, 32u32)
+    workgroup_barrier()
+    fold(mut tile, lane, 16u32)
+    workgroup_barrier()
+    fold(mut tile, lane, 8u32)
+    workgroup_barrier()
+    fold(mut tile, lane, 4u32)
+    workgroup_barrier()
+    fold(mut tile, lane, 2u32)
+    workgroup_barrier()
+    fold(mut tile, lane, 1u32)
+    workgroup_barrier()
+    if lane < 1u32 { dst[group] = tile[0u32] }
+}

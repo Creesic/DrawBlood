@@ -2,19 +2,19 @@ namespace drawblood_vk
 
 // Only the per-frame drive changes on the host. The final pass writes next
 // frame's state after all reads of the previous state have completed.
-priv fn run_motion(d: bgpu_vk.Device, session: Session, queue: bgpu_vk.Queue,
+priv fn run_profile(d: bgpu_vk.Device, session: Session, queue: bgpu_vk.Queue,
                    submits: [bgpu_vk.SubmitInfo], fences: [bgpu_vk.Fence])
     needs { bgpu_vk.Driver, std.sys.Stdio, std.sys.Fs } fails { bgpu_vk.Error, Unavailable, std.sys.IoError } {
-    let drives = std.sys.Fs.read("frames.bin")?
+    let drives = if MOTION { std.sys.Fs.read("frames.bin")? } else { Vec.new<u8>() }
     let size = CAPACITY * 16
-    if size == 0 || drives.len() < size + 1 || (drives.len() - 1) % size != 0 {
+    if MOTION && (size == 0 || drives.len() < size + 1 || (drives.len() - 1) % size != 0) {
         fail Unavailable { why: "invalid motion capture" }
     }
-    let samples = (drives.len() - 1) / size
-    let capture = drives[0] == 1
+    let samples = if MOTION { (drives.len() - 1) / size } else { 0u64 }
+    let capture = MOTION && drives[0] == 1
     let count = if capture { samples } else { REPLAYS.to_u64() }
     let result = Vec.with_capacity<u8>(if capture { 2 * size * count } else { 0 })
-    let state = Vec.filled(2 * size, 0u8)
+    let state = Vec.filled(if capture { 2 * size } else { 0u64 }, 0u8)
     let timing = Vec.with_capacity<u8>(40 * count)
     let ticks = Vec.filled(16, 0u8)
     let ptr = bgpu_vk.Ptr.alloc_zeroed(16)
@@ -22,9 +22,11 @@ priv fn run_motion(d: bgpu_vk.Device, session: Session, queue: bgpu_vk.Queue,
     defer ptr.free_heap()
     let drive = session.mapped.add(OFFSETS[1])
     for frame in 0..count {
-        let offset = 1 + (frame % samples) * size
         let start = std.perf.now_ns()
-        drive.upload_u8(drives[offset..offset+size])
+        if MOTION {
+            let offset = 1 + (frame % samples) * size
+            drive.upload_u8(drives[offset..offset+size])
+        }
         let uploaded = std.perf.now_ns()
         if frame > 0 { d.reset_fences(fences)? }
         let before = std.perf.now_ns()
@@ -32,7 +34,7 @@ priv fn run_motion(d: bgpu_vk.Device, session: Session, queue: bgpu_vk.Queue,
         let submitted = std.perf.now_ns()
         let status = d.wait_for_fences(fences, 1, std.u64.MAX)?
         let finished = std.perf.now_ns()
-        if status.raw != 0 { fail Unavailable { why: "motion fence timeout" } }
+        if status.raw != 0 { fail Unavailable { why: "profile fence timeout" } }
         let ok = d.get_query_pool_results(session.queries, 0, 2, 16, ptr, 8, bgpu_vk.QueryResultFlags.TYPE_64)?
         if ok.raw != 0 { fail Unavailable { why: "timestamp unavailable" } }
         ptr.download_u8(mut ticks)

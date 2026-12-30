@@ -35,7 +35,17 @@ priv fn select_4090(instance: bgpu_vk.Instance) -> Adapter needs { bgpu_vk.Drive
         let families = instance.get_physical_device_queue_family_properties(physical)
         for i in 0..families.len() {
             if !families[i].queue_flags.contains(bgpu_vk.QueueFlags.COMPUTE) { continue }
-            if MOTION {
+            if COLLECTIVE {
+                let limits = p.limits
+                if limits.max_compute_work_group_invocations < 64 || limits.max_compute_work_group_size[0] < 64
+                    || limits.max_compute_shared_memory_size < SHARED_BYTES
+                    || (CAPACITY + 63) / 64 > limits.max_compute_work_group_count[0].to_u64()
+                    || CAPACITY * 4 > limits.max_storage_buffer_range.to_u64() {
+                    fail Unavailable { why: "workgroup or storage limit exceeded" }
+                }
+                std.sys.Stdio.eprintln("LIMITS|${limits.max_compute_shared_memory_size}|${limits.max_compute_work_group_invocations}|${limits.max_compute_work_group_size[0]}|${limits.max_compute_work_group_count[0]}|${limits.max_storage_buffer_range}")
+            }
+            if PROFILE {
                 if families[i].timestamp_valid_bits != 64 { fail Unavailable { why: "64-bit GPU timestamps" } }
                 std.sys.Stdio.eprintln("TIMESTAMP_NS|${p.limits.timestamp_period}")
             }

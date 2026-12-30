@@ -125,6 +125,11 @@ def pass_table(layout, passes):
             access = binding["access"]
             if slot == len(resources) - 1:
                 require(access == "uniform", "expected params")
+            elif access == "atomic":
+                require(layout.get("collective", {}).get("scope") == "device"
+                        and len(passes) == 1 and slot == 1 and spec["access"] == "atomic",
+                        "expected a single initialized atomic accumulator")
+                writes.append(name)
             elif access == "write":
                 feedback = layout.get("feedback") == name and step == len(passes) - 1
                 require(name not in initialized or feedback, "resource already initialized")
@@ -139,12 +144,37 @@ def pass_table(layout, passes):
     return ",\n".join(rows)
 
 
+def check_group_features(layout):
+    # Vulkan 1.2 compute guarantees workgroup memory, control barriers
+    # and 32-bit integer atomics. Physical limits are checked on the device.
+    group = layout["collective"]
+    local = group["local_counter"]
+    tree = group["tree"]
+    require(not (local and tree) and group["shared_bytes"] == (256 if tree else 4 if local else 0)
+            and group["barriers"] == (7 if tree else 2 if local else 0), "unsupported shared layout")
+    features = {"workgroup_memory", "workgroup_barrier"} if tree or local else set()
+    if local:
+        require(group["scope"] == "workgroup", "expected shared atomic counter")
+        features.add("workgroup_atomic_add_u32")
+    elif group["scope"] == "device":
+        features.add("storage_atomic_add_u32")
+    else:
+        require(group["scope"] == "none" and tree, "unsupported atomic scope")
+    require(set(layout["required_features"]) == features, "unsupported collective features")
+
+
 def build_host(base, layout, offsets, length, passes=None, replays=1):
     strides = layout.get("strides", [4, 4, 4])
     require(len(offsets) == len(strides) + 1 == len(layout["bindings"]) and 1 <= replays <= 10000,
             "invalid binding or replay count")
     require(strides == [b["stride"] * b.get("elements", 1) for b in layout["bindings"][:-1]], "host stride mismatch")
     motion = layout.get("feedback") is not None
+    group = layout.get("collective")
+    if group:
+        check_group_features(layout)
+        require(not motion and passes is None and strides == [4, 4] and layout["workgroup"] == [64, 1, 1]
+                and layout["bindings"][1]["access"] == ("atomic" if group["scope"] == "device" else "write"),
+                "invalid collective layout")
     if motion:
         require([s["entry"] for s in passes] == ["buddy_predict", "buddy_gather", "buddy_seat", "buddy_velocity"]
                 and layout["feedback"] == "state" and offsets[0] == 0 and strides == [32, 16, 56, 32, 32, 32]
@@ -158,6 +188,10 @@ def build_host(base, layout, offsets, length, passes=None, replays=1):
         f"const STRIDES: [u64; {len(strides)}] = {strides}\nconst UNIFORM: u32 = {len(strides)}\n"
         f"const REPLAYS: u32 = {replays}\n"
         f"const MOTION: bool = {str(motion).lower()}\n"
+        f"const PROFILE: bool = {str(motion or bool(group)).lower()}\n"
+        f"const COLLECTIVE: bool = {str(bool(group)).lower()}\n"
+        f"const SHARED_BYTES: u32 = {group['shared_bytes'] if group else 0}\n"
+        f"const ACCUMULATE: bool = {str(bool(group and group['scope'] == 'device')).lower()}\n"
         "fn load_passes() -> Vec<Pass> needs { std.sys.Fs } fails { Unavailable, std.sys.IoError } {\n"
         f"    [{table}]\n}}\n"
         f"const TOTAL_BYTES: u64 = {length}\nconst CAPACITY: u64 = {layout['capacity']}\n"
@@ -173,8 +207,10 @@ def dispatch(base, exe, report, offsets, case):
         report["shader_sha256"] = {name: sha(base / (name + ".spv")) for name in report["passes"]}
     else:
         report["shader_sha256"] = sha(base / (report["pass"] + ".spv"))
-    report.update(offsets=offsets, vectors_sha256=sha(VECTORS), workgroup=[64, 1, 1],
+    report.update(offsets=offsets, workgroup=[64, 1, 1],
                   groups=[case["groups_x"], 1, 1])
+    if "collective" not in report:
+        report["vectors_sha256"] = sha(VECTORS)
     (base / "vk_layer_settings.txt").write_text(
         "khronos_validation.validate_sync = true\n"
         "khronos_validation.debug_action = VK_DBG_LAYER_ACTION_LOG_MSG\n"

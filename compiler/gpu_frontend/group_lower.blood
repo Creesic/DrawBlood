@@ -1,0 +1,135 @@
+namespace blood.gpu
+
+@derive(Copy)
+priv struct GroupInputs {
+    id: bnaga.ExprId, lane: bnaga.ExprId, group: bnaga.ExprId
+    src: bnaga.ExprId, dst: bnaga.ExprId, tile: bnaga.ExprId, zero: bnaga.ExprId
+    active: bnaga.ExprId, leader: bnaga.ExprId
+}
+
+priv fn phase_body(mut f: bnaga.Function, x: GroupInputs, step: Step, width: bnaga.ExprId) -> bnaga.Stmt {
+    let s = step.site
+    let start = f.exprs.items.len().to_u32()
+    let condition = x.active
+    let reject = bnaga.Run {}
+    if step.op is .Barrier { return .ControlBarrier(bnaga.BARRIER_WORK_GROUP) }
+    if step.op is .Reset | .Publish(_) { condition = x.leader }
+    if step.op is .Fold(_) {
+        condition = f.exprs.push(.Binary { op: .Less, left: x.lane, right: width }, s)
+    }
+    let first = f.exprs.items.len().to_u32()
+    let write: bnaga.Stmt = match step.op {
+        .Fill | .LocalAdd | .GlobalAdd => {
+            let source = f.exprs.push(.Access { base: x.src, index: x.id }, s)
+            let value = f.exprs.push(.Load { pointer: source }, s)
+            if step.op is .Fill {
+                let pointer = f.exprs.push(.Access { base: x.tile, index: x.lane }, s)
+                .Store { pointer, value }
+            } else {
+                let base = if step.op is .LocalAdd { x.tile } else { x.dst }
+                let pointer = f.exprs.push(.Access { base, index: x.zero }, s)
+                .Atomic { pointer, fun: .Add, value, result: .None }
+            }
+        }
+        .Reset => {
+            let pointer = f.exprs.push(.Access { base: x.tile, index: x.zero }, s)
+            .Store { pointer, value: x.zero }
+        }
+        .Fold(_) => {
+            let index = f.exprs.push(.Binary { op: .Add, left: x.lane, right: width }, s)
+            let pointer = f.exprs.push(.Access { base: x.tile, index: x.lane }, s)
+            let other = f.exprs.push(.Access { base: x.tile, index }, s)
+            let left = f.exprs.push(.Load { pointer }, s)
+            let right = f.exprs.push(.Load { pointer: other }, s)
+            let value = f.exprs.push(.Binary { op: .Add, left, right }, s)
+            .Store { pointer, value }
+        }
+        .Publish(atomic) => {
+            let source = f.exprs.push(.Access { base: x.tile, index: x.zero }, s)
+            let value = f.exprs.push(.Load { pointer: source }, s)
+            let index = if atomic { x.zero } else { x.group }
+            let pointer = f.exprs.push(.Access { base: x.dst, index }, s)
+            if atomic { .Atomic { pointer, fun: .Add, value, result: .None } } else { .Store { pointer, value } }
+        }
+        .Barrier => .ControlBarrier(bnaga.BARRIER_WORK_GROUP)
+    }
+    let end = f.exprs.items.len().to_u32()
+    let accept = block(mut f.body, [.Emit { start: first, end }, write])
+    if step.op is .Fill {
+        let pointer = f.exprs.push(.Access { base: x.tile, index: x.lane }, s)
+        reject = block(mut f.body, [.Emit { start: end, end: end + 1 }, .Store { pointer, value: x.zero }])
+    }
+    let branch = bnaga.Stmt.If { condition, accept, reject }
+    if first == start { return branch }
+    let body = block(mut f.body, [.Emit { start, end: first }, branch])
+    .Block(body)
+}
+
+priv fn group_module(steps: [Step], name: str) -> bnaga.Module {
+    let m = bnaga.Module {}
+    let f = bnaga.Function {}
+    let s = bnaga.Span {}
+    let (gid, params) = parameters(mut m, mut f)
+    let word = m.types.insert(.None, .Scalar(bnaga.U32), s)
+    let vector = m.types.insert(.None, .Vector { size: .Tri, scalar: bnaga.U32 }, s)
+    let atomic = m.types.insert(.None, .Atomic(bnaga.U32), s)
+    let data = m.types.insert(.None, .Array { base: word, size: .Dynamic, stride: 4 }, s)
+    let global_add = steps[steps.len()-1].op is .GlobalAdd | .Publish(true)
+    let dest = if global_add {
+        m.types.insert(.None, .Array { base: atomic, size: .Dynamic, stride: 4 }, s)
+    } else { data }
+    let src = resource(mut m, mut f, "src", data, .Storage { access: bnaga.ACCESS_LOAD })
+    let dst = resource(mut m, mut f, "dst", dest, .Storage { access: bnaga.ACCESS_LOAD | bnaga.ACCESS_STORE })
+    let uniform = resource(mut m, mut f, "params", params, .Uniform)
+    let tile = if steps[0].op is .GlobalAdd { dst } else {
+        let local = steps[0].op is .Reset
+        let ty = m.types.insert(.None, .Array {
+            base: if local { atomic } else { word }, size: .Constant(if local { 1 } else { 64 }), stride: 4,
+        }, s)
+        let ix = m.globals.len().to_u32()
+        m.globals.push(bnaga.GlobalVariable {
+            name: .Some("tile"), space: .WorkGroup, ty, binding: .None, init: .None, memory: 0,
+        })
+        f.exprs.push(.GlobalVariable(bnaga.GlobalId { ix }), s)
+    }
+    f.arguments.push(bnaga.FunctionArgument {
+        name: .Some("lane"), ty: word, binding: .Some(.BuiltIn(.LocalInvocationIndex)),
+    })
+    f.arguments.push(bnaga.FunctionArgument {
+        name: .Some("group"), ty: vector, binding: .Some(.BuiltIn(.WorkGroupId)),
+    })
+    let lane = f.exprs.push(.FunctionArgument(1), s)
+    let group_id = f.exprs.push(.FunctionArgument(2), s)
+    let zero = f.exprs.push(.Literal(.U32(0)), s)
+    let one = f.exprs.push(.Literal(.U32(1)), s)
+    let widths: Vec<bnaga.ExprId> = []
+    for step in steps {
+        if step.op is .Fold(n) { widths.push(f.exprs.push(.Literal(.U32(n)), step.site)) }
+        else { widths.push(zero) }
+    }
+    let id = f.exprs.push(.AccessIndex { base: gid, index: 0 }, s)
+    let group = f.exprs.push(.AccessIndex { base: group_id, index: 0 }, s)
+    let field = f.exprs.push(.AccessIndex { base: uniform, index: 0 }, s)
+    let count = f.exprs.push(.Load { pointer: field }, s)
+    let active = f.exprs.push(.Binary { op: .Less, left: id, right: count }, s)
+    let leader = f.exprs.push(.Binary { op: .Less, left: lane, right: one }, s)
+    let x = GroupInputs { id, lane, group, src, dst, tile, zero, active, leader }
+    let stmts: Vec<bnaga.Stmt> = [.Emit { start: id.ix, end: leader.ix + 1 }]
+    for i in 0..steps.len() { stmts.push(phase_body(mut f, x, steps[i], widths[i])) }
+    stmts.push(.Return { value: .None })
+    let root = block(mut f.body, stmts)
+    finish(move m, move f, root, name)
+}
+
+pub fn compile_group() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let p = load_program(true)?
+        let steps = group_steps(p.items[3])?
+        let m = group_module(steps, p.names[3])
+        let rw = bnaga.USE_READ | bnaga.USE_WRITE
+        let global = steps[steps.len()-1].op is .GlobalAdd | .Publish(true)
+        let uses: Vec<u8> = [bnaga.USE_READ, if global { rw } else { bnaga.USE_WRITE }, bnaga.USE_READ]
+        if m.globals.len() == 4 { uses.push(rw) }
+        validate_and_emit(m, uses)
+    } catch { e => refuse("kernel.blood byte ${e.at}: ${e.why}") }
+}

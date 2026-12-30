@@ -12,6 +12,7 @@ from verify import require
 SOURCE = WORK / "blood"
 FRONTEND = ROOT / "compiler/gpu_frontend"
 WRITERS = ROOT / "gpu/bnaga"
+GROUP_OPS = ROOT / "kernels/workgroup/ops.blood"
 BUILD = Path(os.environ["XR_BUILD_DIR"])
 
 
@@ -38,6 +39,14 @@ def stage_compiler(base):
     binary = "    put(mut b.body, code, [ty, id, x, y])"
     splice(base / "pkg/bnaga/spv/expr.blood", binary,
            "    if float && op is .Add | .Subtract | .Multiply | .Divide { decorate(mut w, id, 42, []) }\n" + binary)
+    # Workgroup arrays use implicit layout in core Vulkan. The checked subset
+    # keeps these fixed-size tiles distinct from runtime storage arrays.
+    stride = "if !has_bool { decorate(mut w, id, DECO_ARRAY_STRIDE, [stride]) }"
+    splice(base / "pkg/bnaga/spv/types.blood", stride, """let shared_tile = false
+                for g in m.globals {
+                    if g.space is .WorkGroup && g.ty.ix == ty.ix { shared_tile = true }
+                }
+                if !has_bool && !shared_tile { decorate(mut w, id, DECO_ARRAY_STRIDE, [stride]) }""")
     members.append("pkg/bnaga")
     (base / "workspace.blood").write_text("Workspace { members: " + json.dumps(members) + " }\n")
     shutil.copyfile(SOURCE / "package.blood", base / "package.blood")
@@ -46,10 +55,13 @@ def stage_compiler(base):
     splice(base / "compiler/package.blood", "deps: [", 'deps: [Dep { name: "bnaga" }, ')
     splice(base / "compiler/drive/cli.blood", "pub fn main() -> u8 {", '''pub fn main() -> u8 {
     let args_gpu = provide { std.sys.SystemEnv } { std.os.args() }
+    if args_gpu.len() == 1 && args_gpu[0] == "gpu-group" { return provide { std.sys.Host } { blood.gpu.compile_group() } }
     if args_gpu.len() == 1 && args_gpu[0] == "gpu-float" { return provide { std.sys.Host } { blood.gpu.compile_float() } }
     if args_gpu.len() == 1 && args_gpu[0] == "gpu" { return provide { std.sys.Host } { blood.gpu.compile() } }''')
     adapter = base / "compiler/gpu"
     shutil.copytree(FRONTEND, adapter)
+    (adapter / "ops.blood").write_text(
+        "namespace blood.gpu\nconst GROUP_OPS: str = " + json.dumps(GROUP_OPS.read_text()) + "\n")
     # Preserve the exact intrinsic signatures and their order in the adapter's
     # closed symbol table. Only declarations from the locked std are trusted.
     simd = (SOURCE / "std/simd.blood").read_text(encoding="utf8").splitlines()
@@ -66,7 +78,7 @@ def stage_compiler(base):
 
 def compiler():
     prepare(["spv"])
-    sources = [Path(__file__), ROOT / "tools/probe.py", ROOT / "toolchain.lock.json",
+    sources = [Path(__file__), ROOT / "tools/probe.py", ROOT / "toolchain.lock.json", GROUP_OPS,
                WRITERS / "common.blood", WRITERS / "spv.blood", *sorted(FRONTEND.glob("*.blood")),
                *sorted((ROOT / "tests/tripwire").glob("*.blood"))]
     key = hashlib.sha256("".join(sha(p) for p in sources).encode()).hexdigest()
