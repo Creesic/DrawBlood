@@ -1,0 +1,29 @@
+namespace kernels
+
+pub struct Particle {
+    position_inv_mass: simd<f32, 4>
+    velocity_softness: simd<f32, 4>
+}
+
+fn advance(p: simd<f32, 4>, v: simd<f32, 4>, dt: f32) -> simd<f32, 4> {
+    let w = std.simd.f32x4.lane(p, 3u64)
+    if w > 0.0f32 {
+        let q = p + v * std.simd.f32x4.splat(dt)
+        std.simd.f32x4.from_array([
+            std.simd.f32x4.lane(q, 0u64), std.simd.f32x4.lane(q, 1u64),
+            std.simd.f32x4.lane(q, 2u64), w,
+        ])
+    } else { p }
+}
+
+fn integrate(s: Particle, dt: f32) -> Particle {
+    Particle {
+        position_inv_mass: advance(s.position_inv_mass, s.velocity_softness, dt),
+        velocity_softness: s.velocity_softness,
+    }
+}
+
+/// @gpu(compute, workgroup: 64)
+pub fn predict(i: u32, state: [Particle], mut next_state: [Particle], count: u32, dt: f32) {
+    if i < count { next_state[i] = integrate(state[i], dt) }
+}

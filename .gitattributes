@@ -1,0 +1,5 @@
+docs/Blood-GPU-Plan.md -text
+tests/conformance/Blood-GPU-Test-Vectors.json -text
+*.blood text eol=lf
+*.py text eol=lf
+*.ps1 text eol=lf

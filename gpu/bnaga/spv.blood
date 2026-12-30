@@ -1,0 +1,26 @@
+namespace drawblood
+
+fn emit(m: bnaga.Module, info: bnaga.ModuleInfo) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let o = bnaga.spv.Options {
+        minor: 5, flags: 0, fake_missing_bindings: false, bindings: [],
+        capabilities: .Some([1]), bounds: bounds(), zero_initialize: .None,
+        force_loop_bounding: false, ray_query_initialization_tracking: false,
+        trace_ray_argument_validation: false, storage_input_output_16: false,
+        task_dispatch_limits: .None, int_div_checks: true, source: .None,
+    }
+    for g in m.globals {
+        let .Some(slot) = g.binding else { return refuse("missing binding") }
+        o.bindings.push(bnaga.spv.Remapping {
+            from: slot, to: bnaga.spv.BindingTarget { descriptor_set: slot.group, binding: slot.binding },
+        })
+    }
+    let name = m.entry_points[0].name
+    let entry = bnaga.EntryPointName { stage: .Compute, name: name.clone() }
+    let words = try { bnaga.spv.write(m, info, move o, .Some(entry))? }
+        catch { e => return refuse(e.text()) }
+    let bytes = Vec.with_capacity<u8>(words.len() * 4)
+    for w in words { bytes.push_u32_le(w) }
+    try { std.sys.Fs.write("${name}.spv", bytes)? }
+        catch { e => return refuse("SPIR-V write failed: ${e.kind}") }
+    0
+}

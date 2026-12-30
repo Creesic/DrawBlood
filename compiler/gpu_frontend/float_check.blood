@@ -1,0 +1,101 @@
+namespace blood.gpu
+
+// Names are local to this compilation. Reserve the first three definition
+// slots for exactly the SIMD operations whose semantics the GPU implements.
+priv struct Program {
+    items: Vec<Kernel> = []
+    names: Vec<str> = []
+    particle: Option<u64> = .None
+}
+
+priv fn bind_gpu(mut names: blood.Names, name: str, index: u64) -> blood.Hash {
+    let h = blood.Hash { a: index + 1, b: 0, c: 0, d: 0 }
+    names.bindings.insert(name.clone(), h)
+    names.by_hash.insert(h, [name.clone()])
+    h
+}
+
+priv fn resolve_float(source: str) -> Program fails { Problem, blood.Rejected, blood.Unsupported } {
+    let tree = blood.parse(source)?
+    if tree.ns != "kernels" || tree.items.len() == 0 || tree.scopes.len() != 0 {
+        fail Problem { at: 0, why: "expected one kernels namespace" }
+    }
+    let last = tree.items.len() - 1
+    let entry = tree.items[last]
+    if tree.docs.len() != 1 || !tree.docs[0].text.contains("@gpu(compute, workgroup: 64)")
+        || tree.docs[0].target != entry.head {
+        fail Problem { at: entry.head, why: "expected /// @gpu(compute, workgroup: 64) on final function" }
+    }
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: [] }
+    let program = Program {}
+    let env = blood.Sigs.empty()
+    let spaces: Vec<Option<str>> = []
+    // Signature-only prelude for the closed checker. The stock driver also
+    // checks the same file against the pinned std library and runs ownership.
+    let simd = blood.parse(SIMD_DECLS)?
+    for i in 0..simd.items.len() {
+        let p = blood.resolve.resolve_presented_at(simd, i.to_u32(), names, "std/simd.blood")?
+        let name = simd.items[i].name.clone()
+        let h = bind_gpu(mut names, name, i)
+        let sig = blood.check.sig_of(p.draft.def, env)?
+        let _ = blood.Sigs.push_instance(mut env, h, sig, [])
+        env.names.push(name)
+        spaces.push(.Some("std.simd.f32x4"))
+    }
+    for i in 0..tree.items.len() {
+        let item = tree.items[i]
+        if item.attrs.len() != 0 || item.contracts.len() != 0 || item.generics.len() != 0 {
+            fail Problem { at: item.head, why: "unsupported kernel attributes, contracts or generics" }
+        }
+        match item.kind {
+            .Struct { .. } if i == 0 && item.name == "Particle" => { program.particle = .Some(i) }
+            .Fn { generics, needs_row: .None, fails_row: .None, .. } if generics.len() == 0 => {}
+            _ => fail Problem { at: item.head, why: "expected a pure function or Particle record" }
+        }
+        let p = blood.resolve.resolve_presented_at(tree, i.to_u32(), names, "kernel.blood")?
+        let d = p.draft.def
+        env.slot = []
+        let edges: Vec<Option<u32>> = []
+        for sl in d.slots {
+            let row = env.defs.index_of(sl.target) ?? fail Problem { at: item.head, why: "unknown helper or intrinsic" }
+            env.slot.push(row.to_u32())
+            edges.push(.Some(row.to_u32()))
+        }
+        let sig = blood.check.sig_of(d, env)?
+        let result = blood.check.check_subject_with_sig(
+            p.draft.clone(), env.clone(), .None, sig.clone(), "kernels", "kernel.blood",
+            .None, .None, .None, [], [], .Some("kernels"), spaces.clone(), .Public, [],
+        )
+        let .Checked { checked: checked_item, .. } = result else {
+            fail Problem { at: item.head, why: "Blood type check failed in ${item.name}" }
+        }
+        program.items.push(Kernel { def: checked_item.def.clone(), starts: p.expr_offsets.clone(), ends: p.expr_ends.clone() })
+        program.names.push(item.name.clone())
+        let name = "kernels.${item.name}"
+        let h = bind_gpu(mut names, name, i + 3)
+        let _ = blood.Sigs.push_instance(mut env, h, sig, edges)
+        env.names.push(name)
+        spaces.push(.Some("kernels"))
+    }
+    program
+}
+
+priv fn target(k: Kernel, ref_id: std.meta.Def, e: std.meta.Expr) -> u64 fails { Problem } {
+    let .External { slot } = k.def.refs[ref_id.id] else {
+        fail problem(k, e, "recursive or unresolved GPU call")
+    }
+    k.def.slots[slot.to_u64()].target.a - 1
+}
+
+priv fn load_float() -> Program needs { std.sys.Fs } fails { Problem } {
+    try {
+        let bytes = std.sys.Fs.read("kernel.blood")?
+        resolve_float(std.text.from_utf8_slice(bytes)?)?
+    } catch {
+        Problem { at, why } => fail Problem { at, why }
+        std.sys.IoError { .. } => fail Problem { at: 0, why: "cannot read kernel.blood" }
+        std.Malformed { .. } => fail Problem { at: 0, why: "invalid UTF-8" }
+        blood.Rejected { .. } => fail Problem { at: 0, why: "Blood rejected GPU program" }
+        blood.Unsupported { .. } => fail Problem { at: 0, why: "unsupported Blood construct" }
+    }
+}

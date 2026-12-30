@@ -1,0 +1,215 @@
+"""Run add_65 on the desktop RTX 4090, with no runtime shader translator."""
+import base64
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+from probe import BLOOD, LOCK, ROOT, check_toolchain, run, sha, verify_bundle
+from verify import check_spv, fixture, require
+
+BGPU = Path(os.environ["DRAWBLOOD_BGPU"])
+BUNDLE = Path(os.environ.get("DRAWBLOOD_SPV", os.environ["XR_OUT_DIR"]))
+VECTORS = ROOT / "tests/conformance/Blood-GPU-Test-Vectors.json"
+OUT = Path(os.environ["XR_OUT_DIR"])
+
+
+def stage(base):
+    check_toolchain(["spv"])
+    layout = fixture(VECTORS)
+    manifest = json.loads((BUNDLE / "add_wrap.json").read_text())
+    require(manifest["fixture"] == "add_65" and manifest["targets"] == ["spv"]
+            and manifest["vectors_sha256"] == sha(VECTORS) and manifest["toolchain"] == LOCK,
+            "stale Vulkan bundle")
+    verify_bundle(BUNDLE, layout, [Path("add_wrap" + s) for s in (".spv", ".spvasm", ".reflect.json")])
+    binary = base / "add_wrap.spv"
+    shutil.copyfile(BUNDLE / binary.name, binary)
+    require(sha(binary) == manifest["sha256"][binary.name], "SPIR-V changed during copy")
+    run("spirv-val", "--target-env", "vulkan1.2", binary)
+    reflection = json.loads(run("spirv-cross", binary, "--reflect", capture=True))
+    check_spv(layout, reflection, run("spirv-dis", "--raw-id", binary, capture=True))
+    stage_host(base)
+    return layout
+
+
+def stage_host(base):
+    require(run("git", "rev-parse", "HEAD", cwd=BGPU, capture=True).strip() == LOCK["bnaga"]["commit"]
+            and not run("git", "status", "--porcelain", "--ignored", "--", "pkg/bgpu-vk",
+                        cwd=BGPU, capture=True), "unexpected bgpu-vk checkout")
+    (base / "workspace.blood").write_text('Workspace { members: ["pkg/*"] }\n')
+    shutil.copytree(BGPU / "pkg/bgpu-vk", base / "pkg/bgpu-vk", ignore=shutil.ignore_patterns("*tests.blood"))
+    shutil.copytree(ROOT / "runtime/vulkan", base / "pkg/drawblood_vk")
+
+
+def pack(base, layout, vectors, case):
+    count = case["count"]
+    require(0 <= count <= layout["capacity"] and case["groups_x"] == (count + 63) // 64,
+            "invalid launch dimensions")
+    inputs = max(count, 1)
+    records = case["resources"]["sum"]["allocated_records"]
+    require(records == max(1, case["groups_x"]) * 64 + 4
+            and case["resources"]["sum"]["stride"] == 4, "guard allocation")
+    passes = [{"entry": layout["entry"], "bindings": [b["name"] for b in layout["bindings"]]}]
+    require(case["passes"] == (passes if count else []), "unexpected fixture pass")
+    guard = struct.pack("<I", int(vectors["guard_u32_hex"], 16))
+    require(guard == bytes.fromhex("efbeadde"), "unexpected guard word")
+    upload = bytearray()
+    offsets = []
+    for binding in layout["bindings"]:
+        upload.extend(guard * ((-len(upload) % 256) // 4))
+        offsets.append(len(upload))
+        data = case["resources"][binding["name"]]
+        if binding["access"] == "write":
+            upload.extend(guard * records)
+            expected = base64.b64decode(data["expected_active"], validate=True)
+            require(len(expected) == count * 4, "short expected output")
+            reserve = ((layout["capacity"] + 63) // 64 * 64 + 4) * 4
+        else:
+            initial = base64.b64decode(data["initial"], validate=True)
+            uniform = binding["access"] == "uniform"
+            require(len(initial) == (16 if uniform else inputs * 4), "short input")
+            if uniform:
+                require(initial == struct.pack("<4I", count, 0, 0, 0), "invalid parameter block")
+            upload.extend(initial)
+            reserve = 16 if uniform else layout["capacity"] * 4
+        upload.extend(guard * ((offsets[-1] + reserve - len(upload)) // 4))
+    (base / "upload.bin").write_bytes(upload)
+    reference = bytearray(upload)
+    reference[offsets[2]:offsets[2]+len(expected)] = expected
+    return offsets, reference
+
+
+def mismatch(offsets, reference, observed, count, records):
+    require(len(observed) == len(reference), "truncated or oversized readback")
+    # Compare the complete allocation, including the alignment gaps.
+    for pos in range(0, len(reference), 4):
+        want, = struct.unpack_from("<I", reference, pos)
+        got, = struct.unpack_from("<I", observed, pos)
+        if want == got:
+            continue
+        slot = max(i for i, start in enumerate(offsets) if start <= pos)
+        index = (pos - offsets[slot]) // 4
+        name = ["a", "b", "sum", "params"][slot]
+        if index >= [max(count, 1), max(count, 1), records, 4][slot]:
+            name += " padding"
+        return {"resource": name, "index": index, "byte_offset": pos,
+                "expected": f"0x{want:08X}", "observed": f"0x{got:08X}"}
+    return None
+
+
+def build_host(base, layout, offsets, length):
+    entry = layout["entry"]
+    strides = layout.get("strides", [4, 4, 4])
+    require(re.fullmatch(r"[a-z][a-z0-9_]*", entry) and len(offsets) == len(strides) + 1,
+            "invalid kernel name or binding count")
+    sizes = [layout["capacity"] * stride for stride in strides] + [16]
+    for offset, size, end in zip(offsets, sizes, offsets[1:] + [length]):
+        require(0 <= offset < offset + size <= end, "short or overlapping binding")
+    (base / "pkg/drawblood_vk/layout.blood").write_text(
+        f"namespace drawblood_vk\nconst OFFSETS: [u64; {len(offsets)}] = {offsets}\n"
+        f"const STRIDES: [u64; {len(strides)}] = {strides}\nconst UNIFORM: u32 = {len(strides)}\n"
+        f'const SHADER: str = "{entry}.spv"\n'
+        f'fn kernel_name() -> bgpu_vk.CStrPtr {{ bgpu_vk.CStrPtr.of(c"{entry}") }}\n'
+        f"const TOTAL_BYTES: u64 = {length}\nconst CAPACITY: u64 = {layout['capacity']}\n"
+        f"const DYNAMIC: bool = {str(layout.get('dynamic', False)).lower()}\n")
+    exe = base / "drawblood_vk.exe"
+    run(BLOOD, "build", "drawblood_vk.main", "--offline", "--no-color",
+        "--db", base / "db", "-o", exe, cwd=base)
+    return exe
+
+
+def dispatch(base, exe, report, offsets, case):
+    report.update(offsets=offsets, shader_sha256=sha(base / (report["pass"] + ".spv")),
+                  vectors_sha256=sha(VECTORS), workgroup=[64, 1, 1], groups=[case["groups_x"], 1, 1])
+    (base / "vk_layer_settings.txt").write_text(
+        "khronos_validation.validate_sync = true\n"
+        "khronos_validation.debug_action = VK_DBG_LAYER_ACTION_LOG_MSG\n"
+        "khronos_validation.log_filename = validation.log\n"
+        "khronos_validation.report_flags = error,warn,info\n")
+    process = subprocess.run(["scanopy", "run", "--", exe], cwd=base, text=True,
+                             capture_output=True, timeout=45, errors="replace",
+                             env={**os.environ, "VK_LAYER_SETTINGS_PATH": str(base)})
+    (base / "runner.log").write_text(process.stdout + process.stderr, encoding="utf8")
+    if process.returncode:
+        print(process.stdout, process.stderr, file=sys.stderr)
+        if "Unavailable: RTX 4090 with Vulkan 1.2 compute" in process.stderr:
+            report["status"] = "skipped"
+    process.check_returncode()
+    require(f"GROUPS|{case['groups_x']}" in process.stderr.splitlines(), "wrong dispatch count")
+    device, = [line for line in process.stderr.splitlines() if line.startswith("DEVICE|")]
+    _, name, vendor, model, driver, api, family = device.split("|")
+    require((int(vendor), int(model)) == (0x10DE, 0x2684), "wrong physical device")
+    version = int(api)
+    report["device"] = dict(name=name, vendor_id=hex(int(vendor)), device_id=hex(int(model)),
+                            driver=driver, queue_family=int(family),
+                            api=f"{version >> 22}.{version >> 12 & 1023}.{version & 4095}")
+    log = (base / "validation.log").read_text(errors="replace")
+    sync = "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT" in log
+    issues = re.findall(r"^Validation (?!Information:).*", log, re.MULTILINE)
+    report["validation"] = {"synchronization": sync, "issues": issues}
+    require("Khronos Validation Layer Active" in log and sync and "Current Disables: None" in log,
+            "missing full Khronos and synchronization validation")
+    require(not issues, f"validation reported {issues}")
+    return (base / "readback.bin").read_bytes()
+
+
+def run_case(base, exe, report, offsets, reference, case):
+    count = case["count"]
+    records = case["resources"]["sum"]["allocated_records"]
+    observed = dispatch(base, exe, report, offsets, case)
+    name = report["device"]["name"]
+    report["mismatch"] = mismatch(offsets, reference, observed, count, records)
+    require(report["mismatch"] is None, f"GPU mismatch: {report['mismatch']}")
+    # Mutate a copy after readback. The last guard is followed by alignment padding.
+    damaged = bytearray(observed)
+    damaged[offsets[2] + (records - 1) * 4] ^= 1
+    failure = mismatch(offsets, reference, damaged, count, records)
+    require(failure and failure["resource"] == "sum" and failure["index"] == records - 1,
+            "missed last-guard corruption")
+    active = struct.unpack_from(f"<{count}I", observed, offsets[2])
+    report.update(active_words=len(active), guard_words=records-count, immutable_bytes=max(1, count)*8+16,
+                  bytes_compared=len(observed), first=active[0] if count else None, last=active[-1] if count else None,
+                  last_guard_negative_test="passed", readback_sha256=sha(base / "readback.bin"))
+    report["status"] = "passed"
+    print(f"PASS: {case['id']} on {name}, {count} active, {records-count} guards, inputs unchanged")
+
+
+def execute(base, report):
+    layout = stage(base)
+    vectors = json.loads(VECTORS.read_text())
+    case, = [c for c in vectors["cases"] if c["id"] == "add_65"]
+    offsets, reference = pack(base, layout, vectors, case)
+    exe = build_host(base, layout, offsets, len(reference))
+    run_case(base, exe, report, offsets, reference, case)
+    for file in ("drawblood_vk.exe", "add_wrap.spv", "upload.bin", "readback.bin", "vk_layer_settings.txt"):
+        shutil.copyfile(base / file, OUT / file)
+    shutil.copyfile(BGPU / "LICENSE", OUT / "bgpu-LICENSE.txt")
+
+
+def main():
+    base = Path(tempfile.mkdtemp(dir=os.environ["XR_BUILD_DIR"]))
+    print(f"Vulkan work directory: {base}", flush=True)
+    report = {"case": "add_65", "pass": "add_wrap", "backend": "vulkan", "status": "failed",
+              "utc": datetime.now(timezone.utc).isoformat(), "work": str(base), "toolchain": LOCK}
+    try:
+        execute(base, report)
+    except Exception as exc:
+        report["error"] = str(exc)
+        raise
+    finally:
+        for file in ("runner.log", "validation.log"):
+            if (base / file).exists():
+                shutil.copyfile(base / file, OUT / file)
+        result = OUT / "add_65.json"
+        result.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"Result: {result}")
+
+
+if __name__ == "__main__":
+    main()

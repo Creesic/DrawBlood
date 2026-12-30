@@ -1,0 +1,37 @@
+namespace drawblood
+
+// Independent Phase 0 regression with static capacity and hand-built expressions.
+fn addition() -> bnaga.Module {
+    let m = bnaga.Module {}
+    let f = bnaga.Function {}
+    let s = bnaga.Span {}
+    let inputs = setup(mut m, mut f, .Constant(65))
+    let i = f.exprs.push(.AccessIndex { base: inputs.gid, index: 0 }, s)
+    let field = f.exprs.push(.AccessIndex { base: inputs.params, index: 0 }, s)
+    let count = f.exprs.push(.Load { pointer: field }, s)
+    let active = f.exprs.push(.Binary { op: .Less, left: i, right: count }, s)
+
+    // Emit the accesses and both loads only inside the active branch.
+    let pa = f.exprs.push(.Access { base: inputs.a, index: i }, s)
+    let pb = f.exprs.push(.Access { base: inputs.b, index: i }, s)
+    let dst = f.exprs.push(.Access { base: inputs.sum, index: i }, s)
+    let left = f.exprs.push(.Load { pointer: pa }, s)
+    let right = f.exprs.push(.Load { pointer: pb }, s)
+    // Unsigned 32-bit shader addition is explicitly modulo 2^32.
+    let value = f.exprs.push(.Binary { op: .Add, left, right }, s)
+    let accept = block(mut f.body, [
+        .Emit { start: pa.ix, end: value.ix + 1 },
+        .Store { pointer: dst, value },
+    ])
+    let root = block(mut f.body, [
+        .Emit { start: i.ix, end: active.ix + 1 },
+        .If { condition: active, accept, reject: bnaga.Run {} },
+        .Return { value: .None },
+    ])
+    finish(move m, move f, root)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let m = addition()
+    validate_and_emit(m)
+}

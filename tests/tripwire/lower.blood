@@ -1,0 +1,9 @@
+namespace bnaga
+
+pub fn parse_str(source: str) -> Module fails { bnaga.wgsl.Error } {
+    fail bnaga.wgsl.Error { message: "disabled: parse_str" }
+}
+
+pub fn lower(move a: bnaga.wgsl.Ast) -> Module fails { bnaga.wgsl.Error } {
+    fail bnaga.wgsl.Error { message: "disabled: lower" }
+}

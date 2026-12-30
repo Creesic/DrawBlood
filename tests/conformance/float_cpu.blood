@@ -1,0 +1,46 @@
+namespace kernels
+
+priv fn word(bytes: [u8], k: u64) -> u32 {
+    bytes[k].to_u32() | bytes[k+1].to_u32() << 8 | bytes[k+2].to_u32() << 16 | bytes[k+3].to_u32() << 24
+}
+
+priv fn vector(bytes: [u8], start: u64) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        f32.from_bits(word(bytes, start)), f32.from_bits(word(bytes, start + 4)),
+        f32.from_bits(word(bytes, start + 8)), f32.from_bits(word(bytes, start + 12)),
+    ])
+}
+
+fn run_predict(bytes: [u8], count: u32, dt: f32) -> Vec<u8> {
+    let state = [Particle {
+        position_inv_mass: vector(bytes, j * 32),
+        velocity_softness: vector(bytes, j * 32 + 16),
+    } for j in 0..count.to_u64()]
+    let next = state.clone()
+    for i in 0..count { predict(i, state, mut next, count, dt) }
+    let result: Vec<u8> = []
+    for s in next {
+        for x in std.simd.f32x4.to_array(s.position_inv_mass) { result.push_u32_le(x.to_bits()) }
+        for x in std.simd.f32x4.to_array(s.velocity_softness) { result.push_u32_le(x.to_bits()) }
+    }
+    result
+}
+
+fn run_rounding(bytes: [u8], count: u32) -> Vec<u8> {
+    let abc = [vector(bytes, j * 16) for j in 0..count.to_u64()]
+    let separate = Vec.filled(count.to_u64(), f32.from_bits(0xdeadbeef))
+    for i in 0..count { separate_rounding(i, abc, mut separate, count) }
+    let result: Vec<u8> = []
+    for x in separate { result.push_u32_le(x.to_bits()) }
+    result
+}
+
+pub fn main() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("upload.bin")?
+    let n = bytes.len() - 16
+    let count = word(bytes, n)
+    let result = if PREDICT {
+        run_predict(bytes, count, f32.from_bits(word(bytes, n + 4)))
+    } else { run_rounding(bytes, count) }
+    std.sys.Fs.write("cpu.bin", result)?
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "drawblood_vk"
+    src: "."
+    entry: "drawblood_vk.main"
+    deps: [Dep { name: "bgpu_vk", allow_ffi: true }]
+    caps: [.Fs, .Stdio]
+    ffi: Ffi {}
+}

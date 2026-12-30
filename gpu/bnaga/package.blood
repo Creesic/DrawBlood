@@ -1,0 +1,7 @@
+Package {
+    name: "drawblood"
+    src: "."
+    entry: "drawblood.main"
+    deps: [Dep { name: "bnaga" }]
+    caps: [.Fs, .Stdio]
+}

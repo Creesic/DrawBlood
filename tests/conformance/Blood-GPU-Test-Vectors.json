@@ -1,0 +1,373 @@
+{
+  "schema": "blood-gpu-fixtures/1",
+  "workgroup": [
+    64,
+    1,
+    1
+  ],
+  "encoding": "base64",
+  "byte_order": "little",
+  "guard_u32_hex": "deadbeef",
+  "rules": [
+    "Use fresh buffers per case. Each binding array is ordered by Vulkan set 0 binding and Metal buffer index, starting at zero.",
+    "Each params buffer is 16 bytes: u32 count, f32 dt, u32 zero, u32 zero.",
+    "For each resource with expected_active, initialize every 32-bit word of the allocation with guard_u32_hex. Compare the first count records to expected_active, then verify every remaining word still holds the guard.",
+    "Resources with initial are immutable. With count zero, skip all dispatches and verify allocations are unchanged.",
+    "For a two-pass case, keep sum on device between passes. Verify all writable resources only after the final pass."
+  ],
+  "entries": {
+    "add_wrap": {
+      "bindings": [
+        "read",
+        "read",
+        "write",
+        "uniform"
+      ],
+      "formula": "sum[i] = (a[i] + b[i]) mod 2^32, all u32"
+    },
+    "ring_sum": {
+      "bindings": [
+        "read",
+        "write",
+        "uniform"
+      ],
+      "formula": "ring[i] = (sum[i] + sum[(i + 1) mod count]) mod 2^32, all u32"
+    },
+    "predict": {
+      "bindings": [
+        "read",
+        "write",
+        "uniform"
+      ],
+      "formula": "Copy eight f32 fields. Where field 3 > 0, add fields 4..6 times dt to fields 0..2. Preserve fields 3..7."
+    },
+    "separate_rounding": {
+      "bindings": [
+        "read",
+        "write",
+        "uniform"
+      ],
+      "formula": "Use one f32x4 per record. Result = round_f32(round_f32(x * y) + z). Require numeric zero of either sign for this case. A fused result of -2^-46 fails."
+    }
+  },
+  "cases": [
+    {
+      "id": "add_0",
+      "count": 0,
+      "groups_x": 0,
+      "passes": [],
+      "resources": {
+        "a": {
+          "initial": "/f///w==",
+          "type": "storage"
+        },
+        "b": {
+          "initial": "BwAAAA==",
+          "type": "storage"
+        },
+        "sum": {
+          "stride": 4,
+          "allocated_records": 68,
+          "expected_active": "",
+          "type": "storage"
+        },
+        "params": {
+          "initial": "AAAAAAAAAAAAAAAAAAAAAA==",
+          "type": "params"
+        }
+      }
+    },
+    {
+      "id": "add_1",
+      "count": 1,
+      "groups_x": 1,
+      "passes": [
+        {
+          "entry": "add_wrap",
+          "bindings": [
+            "a",
+            "b",
+            "sum",
+            "params"
+          ]
+        }
+      ],
+      "resources": {
+        "a": {
+          "initial": "/f///w==",
+          "type": "storage"
+        },
+        "b": {
+          "initial": "BwAAAA==",
+          "type": "storage"
+        },
+        "sum": {
+          "stride": 4,
+          "allocated_records": 68,
+          "expected_active": "BAAAAA==",
+          "type": "storage"
+        },
+        "params": {
+          "initial": "AQAAAAAAAAAAAAAAAAAAAA==",
+          "type": "params"
+        }
+      }
+    },
+    {
+      "id": "add_63",
+      "count": 63,
+      "groups_x": 1,
+      "passes": [
+        {
+          "entry": "add_wrap",
+          "bindings": [
+            "a",
+            "b",
+            "sum",
+            "params"
+          ]
+        }
+      ],
+      "resources": {
+        "a": {
+          "initial": "/f////D////j////1v///8n///+8////r////6L///+V////iP///3v///9u////Yf///1T///9H////Ov///y3///8g////E////wb////5/v//7P7//9/+///S/v//xf7//7j+//+r/v//nv7//5H+//+E/v//d/7//2r+//9d/v//UP7//0P+//82/v//Kf7//xz+//8P/v//Av7///X9///o/f//2/3//879///B/f//tP3//6f9//+a/f//jf3//4D9//9z/f//Zv3//1n9//9M/f//P/3//zL9//8l/f//GP3//wv9///+/P//8fz//+T8///X/P//",
+          "type": "storage"
+        },
+        "b": {
+          "initial": "BwAAAAsAAAARAAAAGQAAACMAAAAvAAAAPQAAAE0AAABfAAAAcwAAAIkAAAChAAAAuwAAANcAAAD1AAAAFQEAADcBAABbAQAAgQEAAKkBAADTAQAA/wEAAC0CAABdAgAAjwIAAMMCAAD5AgAAMQMAAGsDAACnAwAA5QMAACUEAABnBAAAqwQAAPEEAAA5BQAAgwUAAM8FAAAdBgAAbQYAAL8GAAATBwAAaQcAAMEHAAAbCAAAdwgAANUIAAA1CQAAlwkAAPsJAABhCgAAyQoAADMLAACfCwAADQwAAH0MAADvDAAAYw0AANkNAABRDgAAyw4AAEcPAADFDwAA",
+          "type": "storage"
+        },
+        "sum": {
+          "stride": 4,
+          "allocated_records": 68,
+          "expected_active": "BAAAAPv////0////7////+z////r////7P///+/////0////+////wQAAAAPAAAAHAAAACsAAAA8AAAATwAAAGQAAAB7AAAAlAAAAK8AAADMAAAA6wAAAAwBAAAvAQAAVAEAAHsBAACkAQAAzwEAAPwBAAArAgAAXAIAAI8CAADEAgAA+wIAADQDAABvAwAArAMAAOsDAAAsBAAAbwQAALQEAAD7BAAARAUAAI8FAADcBQAAKwYAAHwGAADPBgAAJAcAAHsHAADUBwAALwgAAIwIAADrCAAATAkAAK8JAAAUCgAAewoAAOQKAABPCwAAvAsAACsMAACcDAAA",
+          "type": "storage"
+        },
+        "params": {
+          "initial": "PwAAAAAAAAAAAAAAAAAAAA==",
+          "type": "params"
+        }
+      }
+    },
+    {
+      "id": "add_64",
+      "count": 64,
+      "groups_x": 1,
+      "passes": [
+        {
+          "entry": "add_wrap",
+          "bindings": [
+            "a",
+            "b",
+            "sum",
+            "params"
+          ]
+        }
+      ],
+      "resources": {
+        "a": {
+          "initial": "/f////D////j////1v///8n///+8////r////6L///+V////iP///3v///9u////Yf///1T///9H////Ov///y3///8g////E////wb////5/v//7P7//9/+///S/v//xf7//7j+//+r/v//nv7//5H+//+E/v//d/7//2r+//9d/v//UP7//0P+//82/v//Kf7//xz+//8P/v//Av7///X9///o/f//2/3//879///B/f//tP3//6f9//+a/f//jf3//4D9//9z/f//Zv3//1n9//9M/f//P/3//zL9//8l/f//GP3//wv9///+/P//8fz//+T8///X/P//yvz//w==",
+          "type": "storage"
+        },
+        "b": {
+          "initial": "BwAAAAsAAAARAAAAGQAAACMAAAAvAAAAPQAAAE0AAABfAAAAcwAAAIkAAAChAAAAuwAAANcAAAD1AAAAFQEAADcBAABbAQAAgQEAAKkBAADTAQAA/wEAAC0CAABdAgAAjwIAAMMCAAD5AgAAMQMAAGsDAACnAwAA5QMAACUEAABnBAAAqwQAAPEEAAA5BQAAgwUAAM8FAAAdBgAAbQYAAL8GAAATBwAAaQcAAMEHAAAbCAAAdwgAANUIAAA1CQAAlwkAAPsJAABhCgAAyQoAADMLAACfCwAADQwAAH0MAADvDAAAYw0AANkNAABRDgAAyw4AAEcPAADFDwAARRAAAA==",
+          "type": "storage"
+        },
+        "sum": {
+          "stride": 4,
+          "allocated_records": 68,
+          "expected_active": "BAAAAPv////0////7////+z////r////7P///+/////0////+////wQAAAAPAAAAHAAAACsAAAA8AAAATwAAAGQAAAB7AAAAlAAAAK8AAADMAAAA6wAAAAwBAAAvAQAAVAEAAHsBAACkAQAAzwEAAPwBAAArAgAAXAIAAI8CAADEAgAA+wIAADQDAABvAwAArAMAAOsDAAAsBAAAbwQAALQEAAD7BAAARAUAAI8FAADcBQAAKwYAAHwGAADPBgAAJAcAAHsHAADUBwAALwgAAIwIAADrCAAATAkAAK8JAAAUCgAAewoAAOQKAABPCwAAvAsAACsMAACcDAAADw0AAA==",
+          "type": "storage"
+        },
+        "params": {
+          "initial": "QAAAAAAAAAAAAAAAAAAAAA==",
+          "type": "params"
+        }
+      }
+    },
+    {
+      "id": "add_65",
+      "count": 65,
+      "groups_x": 2,
+      "passes": [
+        {
+          "entry": "add_wrap",
+          "bindings": [
+            "a",
+            "b",
+            "sum",
+            "params"
+          ]
+        }
+      ],
+      "resources": {
+        "a": {
+          "initial": "/f////D////j////1v///8n///+8////r////6L///+V////iP///3v///9u////Yf///1T///9H////Ov///y3///8g////E////wb////5/v//7P7//9/+///S/v//xf7//7j+//+r/v//nv7//5H+//+E/v//d/7//2r+//9d/v//UP7//0P+//82/v//Kf7//xz+//8P/v//Av7///X9///o/f//2/3//879///B/f//tP3//6f9//+a/f//jf3//4D9//9z/f//Zv3//1n9//9M/f//P/3//zL9//8l/f//GP3//wv9///+/P//8fz//+T8///X/P//yvz//738//8=",
+          "type": "storage"
+        },
+        "b": {
+          "initial": "BwAAAAsAAAARAAAAGQAAACMAAAAvAAAAPQAAAE0AAABfAAAAcwAAAIkAAAChAAAAuwAAANcAAAD1AAAAFQEAADcBAABbAQAAgQEAAKkBAADTAQAA/wEAAC0CAABdAgAAjwIAAMMCAAD5AgAAMQMAAGsDAACnAwAA5QMAACUEAABnBAAAqwQAAPEEAAA5BQAAgwUAAM8FAAAdBgAAbQYAAL8GAAATBwAAaQcAAMEHAAAbCAAAdwgAANUIAAA1CQAAlwkAAPsJAABhCgAAyQoAADMLAACfCwAADQwAAH0MAADvDAAAYw0AANkNAABRDgAAyw4AAEcPAADFDwAARRAAAMcQAAA=",
+          "type": "storage"
+        },
+        "sum": {
+          "stride": 4,
+          "allocated_records": 132,
+          "expected_active": "BAAAAPv////0////7////+z////r////7P///+/////0////+////wQAAAAPAAAAHAAAACsAAAA8AAAATwAAAGQAAAB7AAAAlAAAAK8AAADMAAAA6wAAAAwBAAAvAQAAVAEAAHsBAACkAQAAzwEAAPwBAAArAgAAXAIAAI8CAADEAgAA+wIAADQDAABvAwAArAMAAOsDAAAsBAAAbwQAALQEAAD7BAAARAUAAI8FAADcBQAAKwYAAHwGAADPBgAAJAcAAHsHAADUBwAALwgAAIwIAADrCAAATAkAAK8JAAAUCgAAewoAAOQKAABPCwAAvAsAACsMAACcDAAADw0AAIQNAAA=",
+          "type": "storage"
+        },
+        "params": {
+          "initial": "QQAAAAAAAAAAAAAAAAAAAA==",
+          "type": "params"
+        }
+      }
+    },
+    {
+      "id": "add_257",
+      "count": 257,
+      "groups_x": 5,
+      "passes": [
+        {
+          "entry": "add_wrap",
+          "bindings": [
+            "a",
+            "b",
+            "sum",
+            "params"
+          ]
+        }
+      ],
+      "resources": {
+        "a": {
+          "initial": "/f////D////j////1v///8n///+8////r////6L///+V////iP///3v///9u////Yf///1T///9H////Ov///y3///8g////E////wb////5/v//7P7//9/+///S/v//xf7//7j+//+r/v//nv7//5H+//+E/v//d/7//2r+//9d/v//UP7//0P+//82/v//Kf7//xz+//8P/v//Av7///X9///o/f//2/3//879///B/f//tP3//6f9//+a/f//jf3//4D9//9z/f//Zv3//1n9//9M/f//P/3//zL9//8l/f//GP3//wv9///+/P//8fz//+T8///X/P//yvz//738//+w/P//o/z//5b8//+J/P//fPz//2/8//9i/P//Vfz//0j8//87/P//Lvz//yH8//8U/P//B/z///r7///t+///4Pv//9P7///G+///ufv//6z7//+f+///kvv//4X7//94+///a/v//177//9R+///RPv//zf7//8q+///Hfv//xD7//8D+///9vr//+n6///c+v//z/r//8L6//+1+v//qPr//5v6//+O+v//gfr//3T6//9n+v//Wvr//036//9A+v//M/r//yb6//8Z+v//DPr////5///y+f//5fn//9j5///L+f//vvn//7H5//+k+f//l/n//4r5//99+f//cPn//2P5//9W+f//Sfn//zz5//8v+f//Ivn//xX5//8I+f//+/j//+74///h+P//1Pj//8f4//+6+P//rfj//6D4//+T+P//hvj//3n4//9s+P//X/j//1L4//9F+P//OPj//yv4//8e+P//Efj//wT4///39///6vf//933///Q9///w/f//7b3//+p9///nPf//4/3//+C9///dff//2j3//9b9///Tvf//0H3//809///J/f//xr3//8N9///APf///P2///m9v//2fb//8z2//+/9v//svb//6X2//+Y9v//i/b//372//9x9v//ZPb//1f2//9K9v//Pfb//zD2//8j9v//Fvb//wn2///89f//7/X//+L1///V9f//yPX//7v1//+u9f//ofX//5T1//+H9f//evX//231//9g9f//U/X//0b1//859f//LPX//x/1//8S9f//BfX///j0///r9P//3vT//9H0///E9P//t/T//6r0//+d9P//kPT//4P0//929P//afT//1z0//9P9P//QvT//zX0//8o9P//G/T//w70//8B9P//9PP//+fz///a8///zfP//8Dz//+z8///pvP//5nz//+M8///f/P//3Lz//9l8///WPP//0vz//8+8///MfP//yTz//8X8///CvP///3y//8=",
+          "type": "storage"
+        },
+        "b": {
+          "initial": "BwAAAAsAAAARAAAAGQAAACMAAAAvAAAAPQAAAE0AAABfAAAAcwAAAIkAAAChAAAAuwAAANcAAAD1AAAAFQEAADcBAABbAQAAgQEAAKkBAADTAQAA/wEAAC0CAABdAgAAjwIAAMMCAAD5AgAAMQMAAGsDAACnAwAA5QMAACUEAABnBAAAqwQAAPEEAAA5BQAAgwUAAM8FAAAdBgAAbQYAAL8GAAATBwAAaQcAAMEHAAAbCAAAdwgAANUIAAA1CQAAlwkAAPsJAABhCgAAyQoAADMLAACfCwAADQwAAH0MAADvDAAAYw0AANkNAABRDgAAyw4AAEcPAADFDwAARRAAAMcQAABLEQAA0REAAFkSAADjEgAAbxMAAP0TAACNFAAAHxUAALMVAABJFgAA4RYAAHsXAAAXGAAAtRgAAFUZAAD3GQAAmxoAAEEbAADpGwAAkxwAAD8dAADtHQAAnR4AAE8fAAADIAAAuSAAAHEhAAArIgAA5yIAAKUjAABlJAAAJyUAAOslAACxJgAAeScAAEMoAAAPKQAA3SkAAK0qAAB/KwAAUywAACktAAABLgAA2y4AALcvAACVMAAAdTEAAFcyAAA7MwAAITQAAAk1AADzNQAA3zYAAM03AAC9OAAArzkAAKM6AACZOwAAkTwAAIs9AACHPgAAhT8AAIVAAACHQQAAi0IAAJFDAACZRAAAo0UAAK9GAAC9RwAAzUgAAN9JAADzSgAACUwAACFNAAA7TgAAV08AAHVQAACVUQAAt1IAANtTAAABVQAAKVYAAFNXAAB/WAAArVkAAN1aAAAPXAAAQ10AAHleAACxXwAA62AAACdiAABlYwAApWQAAOdlAAArZwAAcWgAALlpAAADawAAT2wAAJ1tAADtbgAAP3AAAJNxAADpcgAAQXQAAJt1AAD3dgAAVXgAALV5AAAXewAAe3wAAOF9AABJfwAAs4AAAB+CAACNgwAA/YQAAG+GAADjhwAAWYkAANGKAABLjAAAx40AAEWPAADFkAAAR5IAAMuTAABRlQAA2ZYAAGOYAADvmQAAfZsAAA2dAACfngAAM6AAAMmhAABhowAA+6QAAJemAAA1qAAA1akAAHerAAAbrQAAwa4AAGmwAAATsgAAv7MAAG21AAAdtwAAz7gAAIO6AAA5vAAA8b0AAKu/AABnwQAAJcMAAOXEAACnxgAAa8gAADHKAAD5ywAAw80AAI/PAABd0QAALdMAAP/UAADT1gAAqdgAAIHaAABb3AAAN94AABXgAAD14QAA1+MAALvlAACh5wAAiekAAHPrAABf7QAATe8AAD3xAAAv8wAAI/UAABn3AAAR+QAAC/sAAAf9AAAF/wAABQEBAAcDAQA=",
+          "type": "storage"
+        },
+        "sum": {
+          "stride": 4,
+          "allocated_records": 324,
+          "expected_active": "BAAAAPv////0////7////+z////r////7P///+/////0////+////wQAAAAPAAAAHAAAACsAAAA8AAAATwAAAGQAAAB7AAAAlAAAAK8AAADMAAAA6wAAAAwBAAAvAQAAVAEAAHsBAACkAQAAzwEAAPwBAAArAgAAXAIAAI8CAADEAgAA+wIAADQDAABvAwAArAMAAOsDAAAsBAAAbwQAALQEAAD7BAAARAUAAI8FAADcBQAAKwYAAHwGAADPBgAAJAcAAHsHAADUBwAALwgAAIwIAADrCAAATAkAAK8JAAAUCgAAewoAAOQKAABPCwAAvAsAACsMAACcDAAADw0AAIQNAAD7DQAAdA4AAO8OAABsDwAA6w8AAGwQAADvEAAAdBEAAPsRAACEEgAADxMAAJwTAAArFAAAvBQAAE8VAADkFQAAexYAABQXAACvFwAATBgAAOsYAACMGQAALxoAANQaAAB7GwAAJBwAAM8cAAB8HQAAKx4AANweAACPHwAARCAAAPsgAAC0IQAAbyIAACwjAADrIwAArCQAAG8lAAA0JgAA+yYAAMQnAACPKAAAXCkAACsqAAD8KgAAzysAAKQsAAB7LQAAVC4AAC8vAAAMMAAA6zAAAMwxAACvMgAAlDMAAHs0AABkNQAATzYAADw3AAArOAAAHDkAAA86AAAEOwAA+zsAAPQ8AADvPQAA7D4AAOs/AADsQAAA70EAAPRCAAD7QwAABEUAAA9GAAAcRwAAK0gAADxJAABPSgAAZEsAAHtMAACUTQAAr04AAMxPAADrUAAADFIAAC9TAABUVAAAe1UAAKRWAADPVwAA/FgAACtaAABcWwAAj1wAAMRdAAD7XgAANGAAAG9hAACsYgAA62MAACxlAABvZgAAtGcAAPtoAABEagAAj2sAANxsAAArbgAAfG8AAM9wAAAkcgAAe3MAANR0AAAvdgAAjHcAAOt4AABMegAAr3sAABR9AAB7fgAA5H8AAE+BAAC8ggAAK4QAAJyFAAAPhwAAhIgAAPuJAAB0iwAA74wAAGyOAADrjwAAbJEAAO+SAAB0lAAA+5UAAISXAAAPmQAAnJoAACucAAC8nQAAT58AAOSgAAB7ogAAFKQAAK+lAABMpwAA66gAAIyqAAAvrAAA1K0AAHuvAAAksQAAz7IAAHy0AAArtgAA3LcAAI+5AABEuwAA+7wAALS+AABvwAAALMIAAOvDAACsxQAAb8cAADTJAAD7ygAAxMwAAI/OAABc0AAAK9IAAPzTAADP1QAApNcAAHvZAABU2wAAL90AAAzfAADr4AAAzOIAAK/kAACU5gAAe+gAAGTqAABP7AAAPO4AACvwAAAc8gAAD/QAAAT2AAA=",
+          "type": "storage"
+        },
+        "params": {
+          "initial": "AQEAAAAAAAAAAAAAAAAAAA==",
+          "type": "params"
+        }
+      }
+    },
+    {
+      "id": "two_pass_129",
+      "count": 129,
+      "groups_x": 3,
+      "passes": [
+        {
+          "entry": "add_wrap",
+          "bindings": [
+            "a",
+            "b",
+            "sum",
+            "params"
+          ]
+        },
+        {
+          "entry": "ring_sum",
+          "bindings": [
+            "sum",
+            "ring",
+            "params"
+          ]
+        }
+      ],
+      "resources": {
+        "a": {
+          "initial": "/f////D////j////1v///8n///+8////r////6L///+V////iP///3v///9u////Yf///1T///9H////Ov///y3///8g////E////wb////5/v//7P7//9/+///S/v//xf7//7j+//+r/v//nv7//5H+//+E/v//d/7//2r+//9d/v//UP7//0P+//82/v//Kf7//xz+//8P/v//Av7///X9///o/f//2/3//879///B/f//tP3//6f9//+a/f//jf3//4D9//9z/f//Zv3//1n9//9M/f//P/3//zL9//8l/f//GP3//wv9///+/P//8fz//+T8///X/P//yvz//738//+w/P//o/z//5b8//+J/P//fPz//2/8//9i/P//Vfz//0j8//87/P//Lvz//yH8//8U/P//B/z///r7///t+///4Pv//9P7///G+///ufv//6z7//+f+///kvv//4X7//94+///a/v//177//9R+///RPv//zf7//8q+///Hfv//xD7//8D+///9vr//+n6///c+v//z/r//8L6//+1+v//qPr//5v6//+O+v//gfr//3T6//9n+v//Wvr//036//9A+v//M/r//yb6//8Z+v//DPr////5///y+f//5fn//9j5///L+f//vvn//7H5//+k+f//l/n//4r5//99+f//",
+          "type": "storage"
+        },
+        "b": {
+          "initial": "BwAAAAsAAAARAAAAGQAAACMAAAAvAAAAPQAAAE0AAABfAAAAcwAAAIkAAAChAAAAuwAAANcAAAD1AAAAFQEAADcBAABbAQAAgQEAAKkBAADTAQAA/wEAAC0CAABdAgAAjwIAAMMCAAD5AgAAMQMAAGsDAACnAwAA5QMAACUEAABnBAAAqwQAAPEEAAA5BQAAgwUAAM8FAAAdBgAAbQYAAL8GAAATBwAAaQcAAMEHAAAbCAAAdwgAANUIAAA1CQAAlwkAAPsJAABhCgAAyQoAADMLAACfCwAADQwAAH0MAADvDAAAYw0AANkNAABRDgAAyw4AAEcPAADFDwAARRAAAMcQAABLEQAA0REAAFkSAADjEgAAbxMAAP0TAACNFAAAHxUAALMVAABJFgAA4RYAAHsXAAAXGAAAtRgAAFUZAAD3GQAAmxoAAEEbAADpGwAAkxwAAD8dAADtHQAAnR4AAE8fAAADIAAAuSAAAHEhAAArIgAA5yIAAKUjAABlJAAAJyUAAOslAACxJgAAeScAAEMoAAAPKQAA3SkAAK0qAAB/KwAAUywAACktAAABLgAA2y4AALcvAACVMAAAdTEAAFcyAAA7MwAAITQAAAk1AADzNQAA3zYAAM03AAC9OAAArzkAAKM6AACZOwAAkTwAAIs9AACHPgAAhT8AAIVAAACHQQAA",
+          "type": "storage"
+        },
+        "sum": {
+          "stride": 4,
+          "allocated_records": 196,
+          "expected_active": "BAAAAPv////0////7////+z////r////7P///+/////0////+////wQAAAAPAAAAHAAAACsAAAA8AAAATwAAAGQAAAB7AAAAlAAAAK8AAADMAAAA6wAAAAwBAAAvAQAAVAEAAHsBAACkAQAAzwEAAPwBAAArAgAAXAIAAI8CAADEAgAA+wIAADQDAABvAwAArAMAAOsDAAAsBAAAbwQAALQEAAD7BAAARAUAAI8FAADcBQAAKwYAAHwGAADPBgAAJAcAAHsHAADUBwAALwgAAIwIAADrCAAATAkAAK8JAAAUCgAAewoAAOQKAABPCwAAvAsAACsMAACcDAAADw0AAIQNAAD7DQAAdA4AAO8OAABsDwAA6w8AAGwQAADvEAAAdBEAAPsRAACEEgAADxMAAJwTAAArFAAAvBQAAE8VAADkFQAAexYAABQXAACvFwAATBgAAOsYAACMGQAALxoAANQaAAB7GwAAJBwAAM8cAAB8HQAAKx4AANweAACPHwAARCAAAPsgAAC0IQAAbyIAACwjAADrIwAArCQAAG8lAAA0JgAA+yYAAMQnAACPKAAAXCkAACsqAAD8KgAAzysAAKQsAAB7LQAAVC4AAC8vAAAMMAAA6zAAAMwxAACvMgAAlDMAAHs0AABkNQAATzYAADw3AAArOAAAHDkAAA86AAAEOwAA",
+          "type": "storage"
+        },
+        "params": {
+          "initial": "gQAAAAAAAAAAAAAAAAAAAA==",
+          "type": "params"
+        },
+        "ring": {
+          "stride": 4,
+          "allocated_records": 196,
+          "expected_active": "/////+/////j////2////9f////X////2////+P////v/////////xMAAAArAAAARwAAAGcAAACLAAAAswAAAN8AAAAPAQAAQwEAAHsBAAC3AQAA9wEAADsCAACDAgAAzwIAAB8DAABzAwAAywMAACcEAACHBAAA6wQAAFMFAAC/BQAALwYAAKMGAAAbBwAAlwcAABcIAACbCAAAIwkAAK8JAAA/CgAA0woAAGsLAAAHDAAApwwAAEsNAADzDQAAnw4AAE8PAAADEAAAuxAAAHcRAAA3EgAA+xIAAMMTAACPFAAAXxUAADMWAAALFwAA5xcAAMcYAACrGQAAkxoAAH8bAABvHAAAYx0AAFseAABXHwAAVyAAAFshAABjIgAAbyMAAH8kAACTJQAAqyYAAMcnAADnKAAACyoAADMrAABfLAAAjy0AAMMuAAD7LwAANzEAAHcyAAC7MwAAAzUAAE82AACfNwAA8zgAAEs6AACnOwAABz0AAGs+AADTPwAAP0EAAK9CAAAjRAAAm0UAABdHAACXSAAAG0oAAKNLAAAvTQAAv04AAFNQAADrUQAAh1MAACdVAADLVgAAc1gAAB9aAADPWwAAg10AADtfAAD3YAAAt2IAAHtkAABDZgAAD2gAAN9pAACzawAAi20AAGdvAABHcQAAK3MAABN1AAAIOwAA",
+          "type": "storage"
+        }
+      }
+    },
+    {
+      "id": "predict_5",
+      "count": 5,
+      "groups_x": 1,
+      "passes": [
+        {
+          "entry": "predict",
+          "bindings": [
+            "state",
+            "next_state",
+            "params"
+          ]
+        }
+      ],
+      "resources": {
+        "state": {
+          "initial": "AACAPwAAAMAAAEBAAACAPwAAgEAAAAAAAAAAwQAAAD8AAIDAAACAQAAAgD4AAAAAAACAQgAAAMIAAIA/AACAPgAAAEAAAEBAAACAQAAAAD4AAADBAADAPwAAQEAAAIA/AAAAPgAAgEIAAAAAAAAAQAAAAD8AAIC/AAAAQAAAAAAAAADAAAAAAAAAgD8AAAAAAAAAQQAAAMEAAADBAABAPw==",
+          "type": "storage"
+        },
+        "next_state": {
+          "stride": 32,
+          "allocated_records": 68,
+          "expected_active": "AAAAQAAAAMAAAIA/AACAPwAAgEAAAAAAAAAAwQAAAD8AAIDAAACAQAAAgD4AAAAAAACAQgAAAMIAAIA/AACAPgAAAAAAAFhAAACYQAAAAD4AAADBAADAPwAAQEAAAIA/AACAPgAAf0IAAAA/AAAAQAAAAD8AAIC/AAAAQAAAAAAAAADAAAAAAAAAgD8AAAAAAAAAQQAAAMEAAADBAABAPw==",
+          "type": "storage"
+        },
+        "params": {
+          "initial": "BQAAAAAAgD4AAAAAAAAAAA==",
+          "type": "params"
+        }
+      }
+    },
+    {
+      "id": "separate_rounding_1",
+      "count": 1,
+      "groups_x": 1,
+      "passes": [
+        {
+          "entry": "separate_rounding",
+          "bindings": [
+            "abc",
+            "separate",
+            "params"
+          ]
+        }
+      ],
+      "resources": {
+        "abc": {
+          "initial": "AQCAP/7/fz8AAIC/AAAAAA==",
+          "type": "storage"
+        },
+        "separate": {
+          "stride": 4,
+          "allocated_records": 68,
+          "expected_active": "AAAAAA==",
+          "type": "storage"
+        },
+        "params": {
+          "initial": "AQAAAAAAAAAAAAAAAAAAAA==",
+          "type": "params"
+        }
+      }
+    }
+  ]
+}

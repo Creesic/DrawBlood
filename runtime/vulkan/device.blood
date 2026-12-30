@@ -1,0 +1,118 @@
+namespace drawblood_vk
+
+struct Unavailable { why: str }
+@derive(Copy) struct Adapter { physical: bgpu_vk.PhysicalDevice, family: u32 }
+
+priv fn instance_for(entry: bgpu_vk.Entry) -> bgpu_vk.Instance needs { bgpu_vk.Driver }
+    fails { bgpu_vk.LoadError, bgpu_vk.Error } {
+    let layers = bgpu_vk.CStrings.new()
+    layers.push("VK_LAYER_KHRONOS_validation")
+    defer bgpu_vk.keep(layers)
+    let extensions = bgpu_vk.CStrings.new()
+    extensions.push(bgpu_vk.EXT_VALIDATION_FEATURES_NAME)
+    defer bgpu_vk.keep(extensions)
+    let enabled = [bgpu_vk.ValidationFeatureEnableEXT.SYNCHRONIZATION_VALIDATION]
+    let validation = bgpu_vk.ValidationFeaturesEXT {}
+    validation.set_enabled_validation_features(enabled)
+    let app = bgpu_vk.ApplicationInfo {
+        p_application_name: bgpu_vk.CStrPtr.of(c"DrawBlood"),
+        api_version: bgpu_vk.API_VERSION_1_2,
+    }
+    let handle = entry.create_instance(bgpu_vk.InstanceCreateInfo {
+        p_application_info: bgpu_vk.At.application_info(app),
+        p_next: bgpu_vk.At.validation_features_ext(validation),
+        enabled_layer_count: 1, pp_enabled_layer_names: layers.list(),
+        enabled_extension_count: 1, pp_enabled_extension_names: extensions.list(),
+    })?
+    bgpu_vk.Instance.load(entry, handle, bgpu_vk.API_VERSION_1_2)?
+}
+
+priv fn select_4090(instance: bgpu_vk.Instance) -> Adapter needs { bgpu_vk.Driver, std.sys.Stdio }
+    fails { bgpu_vk.Error, Unavailable } {
+    for physical in instance.enumerate_physical_devices()? {
+        let p = instance.get_physical_device_properties(physical)
+        if p.vendor_id != 0x10de || p.device_id != 0x2684 || p.api_version < bgpu_vk.API_VERSION_1_2 { continue }
+        let families = instance.get_physical_device_queue_family_properties(physical)
+        for i in 0..families.len() {
+            if !families[i].queue_flags.contains(bgpu_vk.QueueFlags.COMPUTE) { continue }
+            let driver = bgpu_vk.PhysicalDeviceDriverProperties {}
+            let details = bgpu_vk.PhysicalDeviceProperties2 { p_next: bgpu_vk.At.physical_device_driver_properties(mut driver) }
+            instance.get_physical_device_properties2(physical, mut details)
+            std.sys.Stdio.eprintln("DEVICE|${bgpu_vk.text(p.device_name)}|${p.vendor_id}|${p.device_id}|${bgpu_vk.text(driver.driver_info)}|${p.api_version}|$i")
+            for j in 0..OFFSETS.len() {
+                let align = if j == UNIFORM.to_u64() { p.limits.min_uniform_buffer_offset_alignment } else { p.limits.min_storage_buffer_offset_alignment }
+                if OFFSETS[j] % align != 0 { fail Unavailable { why: "descriptor alignment" } }
+            }
+            return Adapter { physical, family: i.to_u32() }
+        }
+    }
+    fail Unavailable { why: "RTX 4090 with Vulkan 1.2 compute" }
+}
+
+priv fn open_device(instance: bgpu_vk.Instance, gpu: Adapter) -> bgpu_vk.Device needs { bgpu_vk.Driver }
+    fails { bgpu_vk.Error, bgpu_vk.LoadError } {
+    let priority = [1.0f32]
+    let queue = bgpu_vk.DeviceQueueCreateInfo { queue_family_index: gpu.family }
+    queue.set_queue_priorities(priority)
+    let queues = [queue]
+    let create = bgpu_vk.DeviceCreateInfo {}
+    create.set_queue_create_infos(queues)
+    let handle = instance.create_device(gpu.physical, create)?
+    bgpu_vk.Device.load(instance, handle, bgpu_vk.API_VERSION_1_2)?
+}
+
+priv fn run() needs { bgpu_vk.Driver, std.sys.Fs, std.sys.Stdio }
+    fails { bgpu_vk.Error, bgpu_vk.LoadError, Unavailable, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(SHADER)?
+    let upload = std.sys.Fs.read("upload.bin")?
+    if bytes.len() < 20 || bytes.len() % 4 != 0 || upload.len() != TOTAL_BYTES {
+        fail Unavailable { why: "invalid input length" }
+    }
+    let words: Vec<u32> = []
+    for i in 0..bytes.len() / 4 {
+        let k = i * 4
+        words.push(bytes[k].to_u32() | bytes[k+1].to_u32() << 8 | bytes[k+2].to_u32() << 16 | bytes[k+3].to_u32() << 24)
+    }
+    let n = OFFSETS[UNIFORM.to_u64()]
+    let count = upload[n].to_u64() | upload[n+1].to_u64() << 8 | upload[n+2].to_u64() << 16 | upload[n+3].to_u64() << 24
+    if words[0] != 0x07230203 || count > CAPACITY || (!DYNAMIC && count != CAPACITY) {
+        fail Unavailable { why: "invalid SPIR-V header or element count" }
+    }
+    let groups = ((count + 63) / 64).to_u32()
+    std.sys.Stdio.eprintln("GROUPS|$groups")
+    let entry = bgpu_vk.Entry.load()?
+    defer entry.close()
+    let instance = instance_for(entry)?
+    defer instance.destroy_instance()
+    let gpu = select_4090(instance)?
+    let device = open_device(instance, gpu)?
+    defer device.destroy_device()
+    let properties = instance.get_physical_device_memory_properties(gpu.physical)
+    let result = compute(device, gpu.family, properties, words, upload, count, groups)?
+    std.sys.Fs.write("readback.bin", result)?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    provide { std.Unsafe } {
+        provide { bgpu_vk.Driver } {
+            try {
+                run()?
+                0u8
+            } catch {
+                Unavailable { why } => {
+                    std.sys.Stdio.eprintln("Unavailable: $why")
+                    2u8
+                }
+                bgpu_vk.LoadError.MissingLibrary => error("Vulkan loader unavailable")
+                bgpu_vk.LoadError.MissingFunction { name } => error("Vulkan function unavailable: $name")
+                bgpu_vk.Error { result } => error("Vulkan: ${result.name()} (${result.raw})")
+                std.sys.IoError { kind, .. } => error("File error: $kind")
+            }
+        }
+    }
+}
+
+priv fn error(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    1
+}

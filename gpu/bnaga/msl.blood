@@ -1,0 +1,33 @@
+namespace drawblood
+
+fn emit(m: bnaga.Module, info: bnaga.ModuleInfo) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let o = bnaga.msl.Options {
+        lang_version: bnaga.msl.Version { major: 2, minor: 4 },
+        per_entry_point: Map.new(), inline_samplers: [], spirv_cross_compatibility: false,
+        fake_missing_bindings: false, bounds_checks: bounds(),
+        zero_initialize_workgroup_memory: false, force_loop_bounding: false,
+        task_dispatch_limits: .None, mesh_shader_primitive_indices_clamp: false,
+        emit_int_div_checks: true, ray_query_initialization_tracking: false,
+    }
+    let resources = bnaga.msl.EntryPointResources {}
+    for g in m.globals {
+        let .Some(slot) = g.binding else { return refuse("missing binding") }
+        let writable = g.space is .Storage { access } && access & bnaga.ACCESS_STORE != 0
+        resources.resources.push(bnaga.msl.BoundResource {
+            binding: slot, target: bnaga.msl.BindTarget { buffer: .Some(slot.binding.to_u8()), mutable: writable },
+        })
+    }
+    let _ = o.per_entry_point.insert(ENTRY.clone(), resources)
+    let pipeline = bnaga.msl.PipelineOptions {
+        entry_point: .Some(bnaga.msl.EntryPointKey { stage: .Compute, name: ENTRY }),
+        allow_and_force_point_size: false, vertex_pulling_transform: false,
+        vertex_buffer_mappings: [], binding_array_lengths: [],
+    }
+    let out = try { bnaga.msl.write(m, info, o, pipeline)? }
+        catch { e => return refuse(e.text()) }
+    let .Ok(name) = out.info.entry_point_names[0] else { return refuse("Metal entry omitted") }
+    if name != ENTRY { return refuse("unexpected Metal entry: $name") }
+    try { std.sys.Fs.write("add_wrap.metal", std.bytes.of_str(out.text))? }
+        catch { e => return refuse("Metal write failed: ${e.kind}") }
+    0
+}

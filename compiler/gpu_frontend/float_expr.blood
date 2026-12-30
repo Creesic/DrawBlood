@@ -1,0 +1,132 @@
+namespace blood.gpu
+
+priv struct FloatInputs {
+    index: bnaga.ExprId, input: bnaga.ExprId, dt: bnaga.ExprId, zero: bnaga.ExprId
+    vec4: bnaga.TypeId, record: bnaga.TypeId
+    literals: Map<u32, bnaga.ExprId>
+}
+
+priv struct Frame {
+    item: u64
+    args: Vec<bnaga.ExprId> = []
+    locals: Map<str, bnaga.ExprId> = Map.new()
+}
+
+priv fn field_number(k: Kernel, e: std.meta.Expr, name: str) -> u32 fails { Problem } {
+    if name == "position_inv_mass" { return 0 }
+    if name == "velocity_softness" { return 1 }
+    fail problem(k, e, "unsupported Particle field")
+}
+
+// The checker has already bound every parameter, type, function and field.
+// Only eager, pure, total operations are legal inside value conditionals.
+priv fn expression(p: Program, inputs: FloatInputs, frame: Frame, e: std.meta.Expr,
+                   mut f: bnaga.Function) -> bnaga.ExprId fails { Problem } {
+    let k = p.items[frame.item]
+    let s = span(k, e)
+    match k.def.exprs[e.id] {
+        .Block { .. } => expression(p, inputs, frame, single(k, e)?, mut f)?
+        .Param { index } => {
+            if frame.item + 1 == p.items.len() {
+                if index != 4 { fail problem(k, e, "expected dt or an indexed input") }
+                return inputs.dt
+            }
+            frame.args[index.to_u64()]
+        }
+        .Local { name } => {
+            let .Some(id) = (try frame.locals.get(name)).ok() else { fail problem(k, e, "unknown local") }
+            id
+        }
+        .Let { value, name, body, .. } => {
+            let id = expression(p, inputs, frame, value, mut f)?
+            let inner = frame.clone()
+            inner.locals.insert(name.clone(), id)
+            expression(p, inputs, inner, body, mut f)?
+        }
+        .Index { .. } => {
+            if frame.item + 1 != p.items.len() || indexed(k, e)? != 1 {
+                fail problem(k, e, "only guarded input loads are allowed")
+            }
+            let pointer = f.exprs.push(.Access { base: inputs.input, index: inputs.index }, s)
+            f.exprs.push(.Load { pointer }, s)
+        }
+        .Lit { lit: .F32 { bits } } => {
+            let .Some(id) = (try inputs.literals.get(bits)).ok() else { fail problem(k, e, "missing f32 literal") }
+            id
+        }
+        .Binary { op, lhs, rhs } => {
+            let binary: bnaga.BinaryOp = match op {
+                .Add => .Add
+                .Sub => .Subtract
+                .Mul => .Multiply
+                .Div => .Divide
+                .Gt => .Greater
+                .Lt => .Less
+                _ => fail problem(k, e, "unsupported floating operation")
+            }
+            let left = expression(p, inputs, frame, lhs, mut f)?
+            let right = expression(p, inputs, frame, rhs, mut f)?
+            f.exprs.push(.Binary { op: binary, left, right }, s)
+        }
+        .If { cond, then_branch, else_branch } => {
+            let condition = expression(p, inputs, frame, cond, mut f)?
+            let accept = expression(p, inputs, frame, then_branch, mut f)?
+            let reject = expression(p, inputs, frame, else_branch, mut f)?
+            f.exprs.push(.Select { condition, accept, reject }, s)
+        }
+        .Field { base, field } => {
+            let obj = expression(p, inputs, frame, base, mut f)?
+            f.exprs.push(.AccessIndex { base: obj, index: field_number(k, e, field)? }, s)
+        }
+        .StructInit { ty, fields, .. } => {
+            if !p.particle.is_some() || target(k, ty, e)? != 3 || fields.len() != 2 {
+                fail problem(k, e, "expected complete Particle")
+            }
+            let ids: Vec<bnaga.ExprId> = [inputs.zero, inputs.zero]
+            for field in fields {
+                let index = field_number(k, e, field.name)?
+                ids[index.to_u64()] = expression(p, inputs, frame, field.value, mut f)?
+            }
+            let components = f.exprs.list(ids)
+            f.exprs.push(.Compose { ty: inputs.record, components }, s)
+        }
+        .Call { callee, args, has_member: false, .. } => {
+            let id = target(k, callee, e)?
+            if id == 0 {
+                let base = expression(p, inputs, frame, args[0].value, mut f)?
+                let lane = args[1].value
+                let .Lit { lit: .U64 { value } } = k.def.exprs[lane.id] else {
+                    fail problem(k, lane, "expected constant lane")
+                }
+                if value >= 4 { fail problem(k, lane, "lane out of range") }
+                return f.exprs.push(.AccessIndex { base, index: value.to_u32() }, s)
+            }
+            if id == 1 {
+                let value = expression(p, inputs, frame, args[0].value, mut f)?
+                return f.exprs.push(.Splat { size: .Quad, value }, s)
+            }
+            if id == 2 {
+                let .List { items, clause: .None } = k.def.exprs[args[0].value.id] else {
+                    fail problem(k, e, "expected four lanes")
+                }
+                let lanes: Vec<bnaga.ExprId> = []
+                for item in items {
+                    let .Value { expr } = item else { fail problem(k, e, "expected lane value") }
+                    lanes.push(expression(p, inputs, frame, expr, mut f)?)
+                }
+                let components = f.exprs.list(lanes)
+                return f.exprs.push(.Compose { ty: inputs.vec4, components }, s)
+            }
+            let ix = id - 3
+            if ix >= frame.item { fail problem(k, e, "recursive GPU call") }
+            let .Fn { func } = p.items[ix].def.kind else { fail problem(k, e, "expected pure helper") }
+            if args.len() != func.params.len() { fail problem(k, e, "expected all helper arguments") }
+            let child = Frame { item: ix }
+            for arg in args { child.args.push(expression(p, inputs, frame, arg.value, mut f)?) }
+            try { expression(p, inputs, child, func.body, mut f)? } catch {
+                err => fail Problem { at: err.at, why: "${p.names[ix]}: ${err.why}" }
+            }
+        }
+        _ => fail problem(k, e, "unsupported GPU value")
+    }
+}

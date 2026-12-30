@@ -1,0 +1,48 @@
+namespace blood.gpu
+
+priv struct Problem { at: u32, why: str }
+
+priv struct Kernel {
+    def: blood.Def
+    starts: Vec<u32>
+    ends: Vec<u32>
+}
+
+// Single closed entry. External names and services have no GPU implementations.
+priv fn checked(source: str) -> Kernel fails { Problem, blood.Rejected, blood.Unsupported } {
+    let tree = blood.parse(source)?
+    if tree.items.len() != 1 || tree.items[0].name != ENTRY || tree.ns != "kernels" {
+        fail Problem { at: 0, why: "expected one kernels.add_wrap entry" }
+    }
+    if tree.docs.len() != 1 || !tree.docs[0].text.contains("@gpu(compute, workgroup: 64)") {
+        fail Problem { at: 0, why: "expected /// @gpu(compute, workgroup: 64)" }
+    }
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: [] }
+    let p = blood.resolve.resolve_presented_at(tree, 0, names, "kernel.blood")?
+    if p.draft.def.slots.len() != 0 || p.draft.open.len() != 0 {
+        fail Problem { at: tree.items[0].head, why: "GPU calls and unresolved names are unsupported" }
+    }
+    let env = blood.Sigs { slot: [], defs: [], sigs: [], edges: [] }
+    let sig = blood.check.sig_of(p.draft.def, env)?
+    let result = blood.check.check_subject_with_sig(
+        p.draft.clone(), move env, .None, sig, "kernels", "kernel.blood",
+        .None, .None, .None, [], [], .Some("kernels"), [], .Public, [],
+    )
+    let .Checked { checked: item, .. } = result else {
+        fail Problem { at: tree.items[0].head, why: "Blood type check failed" }
+    }
+    Kernel { def: item.def.clone(), starts: p.expr_offsets.clone(), ends: p.expr_ends.clone() }
+}
+
+priv fn load() -> Kernel needs { std.sys.Fs } fails { Problem } {
+    try {
+        let bytes = std.sys.Fs.read("kernel.blood")?
+        checked(std.text.from_utf8_slice(bytes)?)?
+    } catch {
+        Problem { at, why } => fail Problem { at, why }
+        std.sys.IoError { .. } => fail Problem { at: 0, why: "cannot read kernel.blood" }
+        std.Malformed { .. } => fail Problem { at: 0, why: "invalid UTF-8" }
+        blood.Rejected { .. } => fail Problem { at: 0, why: "Blood rejected GPU entry" }
+        blood.Unsupported { .. } => fail Problem { at: 0, why: "unsupported Blood construct" }
+    }
+}

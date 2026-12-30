@@ -1,0 +1,13 @@
+namespace drawblood
+
+fn emit(m: bnaga.Module, info: bnaga.ModuleInfo) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    try { let _ = bnaga.parse_str("")?; return 1 }
+        catch { e => if e.message != "disabled: parse_str" { return 2 } }
+    try { let _ = bnaga.wgsl.parse("", bnaga.wgsl.Options {})?; return 3 }
+        catch { e => if e.message != "disabled: wgsl.parse" { return 4 } }
+    try { let _ = bnaga.lower(bnaga.wgsl.Ast {})?; return 5 }
+        catch { e => if e.message != "disabled: lower" { return 6 } }
+    try { let _ = bnaga.wgsl_out.write(m, info, 0)?; return 7 }
+        catch { e => if e.text() != "disabled: wgsl_out.write" { return 8 } }
+    0
+}

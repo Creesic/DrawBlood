@@ -1,0 +1,99 @@
+namespace drawblood
+
+const ENTRY: str = "add_wrap"
+
+priv fn resource(mut m: bnaga.Module, mut f: bnaga.Function, move name: str,
+                 ty: bnaga.TypeId, space: bnaga.AddressSpace) -> bnaga.ExprId {
+    let ix = m.globals.len().to_u32()
+    m.globals.push(bnaga.GlobalVariable {
+        name: .Some(name), space, ty, init: .None, memory: 0,
+        binding: .Some(bnaga.ResourceBinding { group: 0, binding: ix }),
+    })
+    f.exprs.push(.GlobalVariable(bnaga.GlobalId { ix }), bnaga.Span {})
+}
+
+fn block(mut body: bnaga.Body, stmts: [bnaga.Stmt]) -> bnaga.Run {
+    let start = body.lists.len().to_u32()
+    for stmt in stmts {
+        body.lists.push(body.stmts.len().to_u32())
+        body.stmts.push(stmt)
+        body.spans.push(bnaga.Span {})
+    }
+    bnaga.Run { start, len: stmts.len().to_u32() }
+}
+
+@derive(Copy)
+struct Inputs {
+    gid: bnaga.ExprId, a: bnaga.ExprId, b: bnaga.ExprId, sum: bnaga.ExprId, params: bnaga.ExprId
+}
+
+priv fn parameters(mut m: bnaga.Module, mut f: bnaga.Function) -> (bnaga.ExprId, bnaga.TypeId) {
+    let s = bnaga.Span {}
+    let word = m.types.insert(.None, .Scalar(bnaga.U32), s)
+    let real = m.types.insert(.None, .Scalar(bnaga.F32), s)
+    let id = m.types.insert(.None, .Vector { size: .Tri, scalar: bnaga.U32 }, s)
+    let start = m.types.members.len().to_u32()
+    let names = ["count", "dt", "pad0", "pad1"]
+    for k in 0..names.len() {
+        m.types.members.push(bnaga.StructMember {
+            name: .Some(names[k].clone()), ty: if k == 1 { real } else { word },
+            binding: .None, offset: k.to_u32() * 4,
+        })
+    }
+    let params = m.types.insert(.Some("Params"), .Struct {
+        members: bnaga.Run { start, len: 4 }, span: 16,
+    }, s)
+    f.arguments.push(bnaga.FunctionArgument {
+        name: .Some("gid"), ty: id, binding: .Some(.BuiltIn(.GlobalInvocationId)),
+    })
+    (f.exprs.push(.FunctionArgument(0), s), params)
+}
+
+fn setup(mut m: bnaga.Module, mut f: bnaga.Function, size: bnaga.ArraySize) -> Inputs {
+    let (gid, params) = parameters(mut m, mut f)
+    let word = m.types.insert(.None, .Scalar(bnaga.U32), bnaga.Span {})
+    let data = m.types.insert(.None, .Array { base: word, size, stride: 4 }, bnaga.Span {})
+    let a = resource(mut m, mut f, "a", data, .Storage { access: bnaga.ACCESS_LOAD })
+    let b = resource(mut m, mut f, "b", data, .Storage { access: bnaga.ACCESS_LOAD })
+    // bnaga rejects write-only storage declarations. Check actual uses below.
+    let sum = resource(mut m, mut f, "sum", data, .Storage { access: bnaga.ACCESS_LOAD | bnaga.ACCESS_STORE })
+    let p = resource(mut m, mut f, "params", params, .Uniform)
+
+    Inputs { gid, a, b, sum, params: p }
+}
+
+fn finish(move m: bnaga.Module, move f: bnaga.Function, root: bnaga.Run, name: str = ENTRY) -> bnaga.Module {
+    f.body.root = root
+    m.entry_points.push(bnaga.EntryPoint {
+        name: name.clone(), stage: .Compute, function: f,
+        workgroup_size: bnaga.WorkgroupSize { x: 64, y: 1, z: 1 },
+        early_depth_test: .None, workgroup_overrides: .None, mesh_info: .None,
+        task_payload: .None, incoming_ray_payload: .None,
+    })
+    m
+}
+
+fn bounds() -> bnaga.back.BoundsChecks {
+    bnaga.back.BoundsChecks {
+        index: .Unchecked, buffer: .Unchecked, image_load: .Unchecked, binding_array: .Unchecked,
+    }
+}
+
+fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+fn validate_and_emit(m: bnaga.Module) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let info = try {
+        bnaga.validate(m, bnaga.ValidationOptions {
+            flags: bnaga.CHECK_ALL, capabilities: 0,
+            subgroup_stages: .Some(0), subgroup_operations: .Some(0),
+            cooperative_matrices: .Some([]), overrides_resolved: true,
+        })?
+    } catch { e => return refuse(std.text.join(e.chain, ": ")) }
+    let expected: Vec<u8> = if m.globals.len() == 3 { [bnaga.USE_READ, bnaga.USE_WRITE, bnaga.USE_READ] }
+        else { [bnaga.USE_READ, bnaga.USE_READ, bnaga.USE_WRITE, bnaga.USE_READ] }
+    if info.entry_points[0].global_uses != expected { return refuse("invalid resource use") }
+    emit(m, info)
+}

@@ -1,0 +1,7 @@
+namespace bnaga.wgsl
+
+pub struct Ast {}
+pub struct Options {}
+pub fn parse(src: str, o: Options) -> Ast fails { Error } {
+    fail Error { message: "disabled: wgsl.parse" }
+}

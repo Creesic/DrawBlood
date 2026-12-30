@@ -1,0 +1,197 @@
+# DrawBlood
+
+DrawBlood compiles a restricted Blood compute function into SPIR-V 1.5
+for Vulkan 1.2. The Windows suite runs the same source on the CPU and
+RTX 4090. Metal source generation is covered by the separate hand-built
+Phase 0 test. Neither path uses WGSL.
+
+## Phase 3 · Run floating-point kernels
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase3.ps1
+~~~
+
+This uses the same cached compiler as Phase 2. A cold build takes several
+minutes. Results, source, SPIR-V, disassembly, reflection and Vulkan logs
+are under the printed `float` output directory on G:.
+
+* [predict.blood](kernels/predict.blood) loads a particle, calls two nested
+  helpers and advances the position of movable particles. Each record holds
+  two 16-byte SIMD vectors at offsets 0 and 16. The inverse mass, velocity
+  and softness are preserved. Pinned particles keep their original position.
+* [separate_rounding.blood](kernels/separate_rounding.blood) multiplies
+  two lanes and adds a third. The fixture requires zero of either sign.
+  A fused multiply-add would give −2⁻⁴⁶. The SPIR-V writer attaches
+  NoContraction to each arithmetic result and the suite checks the IDs.
+
+Both kernels use two storage buffers followed by a 16-byte parameter block.
+The CPU wrapper packs lanes explicitly in little-endian order. The suite
+compares all GPU bytes with the CPU and fixture, including guards, input
+and padding. It also changes the addition inside advance to subtraction
+in a temporary copy and requires the GPU result to change and match Blood.
+
+To test an edit against the native CPU backend, copy a kernel and keep
+its entry name, signature and record layout. For example, change the
+splat argument from dt to dt * 0.5f32 in a copy of predict.blood.
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase3.ps1 -Kernel .\kernels\predict.blood
+scanopy run -- pwsh -NoProfile -File .\phase3.ps1 -Entry separate_rounding -Kernel .\kernels\separate_rounding.blood
+~~~
+
+Custom mode uses the selected fixture inputs and checks arithmetic against
+the edited CPU source. It writes to a separate float-custom directory.
+The supported subset has one final marked entry, a single store guarded by
+i < count, direct calls to earlier pure helpers, immutable locals, typed
+f32 literals, scalar and four-lane arithmetic, comparisons and pure value
+conditionals. Use std.simd.f32x4.lane with a constant u64 index, splat,
+or from_array with four explicit values. Helpers are inlined from checked
+definitions. The GPU adapter recognizes the Particle layout above.
+General record layouts, arbitrary vector widths, recursion, side effects,
+and unchecked indexing are outside this subset. Arithmetic validation
+requires at least one floating-point operation.
+
+## Phase 2 · Run a Blood kernel
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase2.ps1
+~~~
+
+The first run builds a private copy of Blood 0.0.28 with a GPU command.
+Allow several minutes. The tool is cached under the phase2 build directory
+on G: and reused across kernel edits. The installed compiler and its sources
+stay unchanged. The full compiler is needed because the pinned Blood linker
+requires all compiler stages when linking its type checker.
+
+Start with [add_wrap.blood](kernels/add_wrap.blood). The command compiles
+one shader for counts 0, 1, 63, 64, 65 and 257. The host skips the zero
+dispatch and uses ceiling division by 64 otherwise. It binds the active
+range of each runtime-sized array, reads back the full allocation and
+compares it against native Blood and the supplied vectors. An additional
+test reverses the operands and changes addition to subtraction in a temporary
+copy. Both the shader and the GPU output must change.
+
+To try a different expression, use the custom mode. The
+[second example](kernels/mix.blood) multiplies two words and XORs the
+product with the second input.
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase2.ps1 -Kernel .\kernels\mix.blood
+~~~
+
+Custom mode compares all six sizes with the native CPU build of that file.
+Keep the entry name and argument order. The source contract currently accepts
+one kernels.add_wrap function, a global u32 index, two read-only [u32]
+slices, one mutable [u32] slice and a u32 count. The count maps to the first
+word of the 16-byte uniform. The GPU marker is a documentation comment
+recognized by DrawBlood. The overflow annotation is native Blood.
+Both inputs must be read. The one guarded assignment can combine indexed
+loads using wrapping addition, subtraction, multiplication, AND, OR and XOR.
+Calls, locals, scatter, unguarded indexing and other control flow are outside
+this subset. The suite limits the host allocation to 257 active words.
+
+The [build harness](tools/compile_gpu.py) checks ownership with stock Blood.
+The [adapter](compiler/gpu_frontend) calls the compiler's parser, resolver,
+signature builder and type checker on the same bytes. It lowers the checked
+definition by parameter ID, preserving source byte offsets. The shared
+[bnaga adapter](gpu/bnaga/common.blood) validates the module and invokes
+only the SPIR-V writer. No LLVM output or shader text is parsed.
+
+Find the last successful results.json in the printed addition or custom
+output folder, alongside the source, disassembly, reflection and per-case
+logs. Failed runs keep their own work directory printed at startup.
+
+## Reproduce on this workstation
+
+Run in PowerShell from the DrawBlood directory. The launcher uses the local
+G: build-path configuration, four Blood workers, Python 3.12, Git and the
+tool binaries pinned in [toolchain.lock.json](toolchain.lock.json). The first
+run retrieves the bnaga tag into the checkout-specific work directory and
+checks its commit. Blood builds offline. Set BLOOD_EXE to use the same release
+installed elsewhere with its matching standard library.
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase0.ps1 -Cold
+~~~
+
+Omit -Cold to reuse the compiler cache. Use -Target spv or -Target msl
+for just one writer. Use -Target check to exercise the four failing WGSL
+stubs with neither native writer present. The full run does all three.
+Each invocation stages new source trees and Blood databases under G:\xr\work.
+The script prints the verified output folder under G:\xr\out.
+
+## What passed
+
+- Blood 0.0.28 can construct and validate the module through bnaga 0.1.4's
+  public API. No compiler or upstream checkout edits are needed.
+- [The builder](gpu/bnaga/kernel.blood) creates a 64 × 1 × 1 entry named
+  add_wrap. Its only two storage loads and one store are inside the unsigned
+  index guard. The validator confirms that sum is only written. bnaga
+  requires a read/write storage declaration for this output.
+- [The build harness](tools/probe.py) stages one adapter and the matching
+  writer implementation per build. Shared keyword tables, diagnostic types
+  and IR utilities remain available. WGSL parsing, lowering and emission are
+  replaced with [failing stubs](tests/tripwire). The separate check invokes
+  each stub and verifies its error.
+- [The checks](tools/verify.py) replay the add_65 CPU oracle, validate the
+  binary with spirv-val, inspect disassembly and SPIRV-Cross reflection,
+  and check the generated MSL against the same four-slot contract. The MSL
+  checks are specific to the pinned writer's output. SPIRV-Cross runs only
+  for reflection after binary emission. The Metal build never invokes it.
+- Cold, cached and standalone builds produced identical shader bytes. The
+  harness rejects mutated bindings, addition, guard and manifest stride.
+
+The output includes add_wrap.spv, add_wrap.spvasm, add_wrap.reflect.json,
+add_wrap.metal and add_wrap.json. The manifest records the verified
+fixture layout and hashes. Its access fields describe actual kernel use.
+
+## Phase 1 on the RTX 4090
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase1.ps1
+~~~
+
+This rebuilds the SPIR-V target, checks its manifest and binary, then builds
+and runs the [Blood Vulkan host](runtime/vulkan) in a separate workspace.
+Pass -Reuse to use the existing Phase 0 spv bundle and checkout. The harness
+validates the binary again on both paths. The runtime package depends only
+on the pinned bgpu-vk bindings. It passes the words directly to
+vkCreateShaderModule. The [Python test harness](tools/vulkan.py) handles
+fixture decoding, layout constants, build orchestration and byte comparisons.
+
+The runner requires the desktop RTX 4090 (10de:2684), coherent host-visible
+memory and the Khronos validation layer with synchronization validation.
+There is no automatic fallback to the integrated GPU. A skipped device
+test returns a nonzero exit code. Use the script for conformance testing.
+The executable alone performs the dispatch and writes raw readback bytes.
+
+The script prints the location of add_65.json under G:\xr\out. Check its
+status for the latest run. Successful runs also save the exact SPIR-V,
+executable, input and readback bytes alongside the validation log. Work
+directories retain the staged sources and the generated layout.
+
+The Vulkan host uses patterns from the bgpu-vk compute example covered by
+the [upstream MIT license](runtime/vulkan/bgpu-LICENSE.txt).
+
+### Hardware result and limits
+
+This probe specializes the arrays to 65 unsigned words to keep buffer slots
+0–3 identical on both targets. bnaga would request a separate sizes buffer
+for runtime arrays. The 16-byte params block holds count, dt and two padding
+words. Never launch this probe with count above 65.
+
+[add_65](tests/conformance/Blood-GPU-Test-Vectors.json) passed on the
+RTX 4090 with driver 621.40. Two groups of 64 threads produced 65 correct
+words, including 4 at index 0 and 3460 at index 64. All 67 guard words,
+536 immutable bytes and alignment padding were unchanged. The validator
+reported no errors or warnings. The negative control flips a bit in the
+last guard of a readback copy and requires a mismatch at sum index 131.
+
+The sum slice reserves 132 words initialized to 0xDEADBEEF. Only its first
+260 bytes are in the descriptor range. The four descriptors reference
+disjoint regions of one allocation. A compute-to-host barrier and a fence
+precede readback.
+
+Apple compilation, device execution and Metal lowering for source kernels are deferred.
+
+See the [implementation plan](docs/Blood-GPU-Plan.md) for the remaining stages.

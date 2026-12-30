@@ -1,0 +1,22 @@
+{
+  "blood": {
+    "version": "0.0.28",
+    "release_commit": "c3b7430d145ebedb7248e0b92a86780d14c8c211",
+    "windows_x86_64_zip_sha256": "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b",
+    "exe_sha256": "e2a1d678905cff4d0b4b49f8431a51142958643cea372db82a0faef96617b911",
+    "sysroot_sha256": "b5b54f295186a3fd3229033d2c511e9154beed105130938e4dd8d32069bfaa0d"
+  },
+  "vulkan_sdk": {
+    "version": "1.4.341.1",
+    "tools_sha256": {
+      "spirv-val": "14b9820bcdcfea88b0e0db5688c2fd5fe87b957497e689f3bbf535bbd0400979",
+      "spirv-dis": "7cf5075975111d52205ec774e121923aa4983c0dbf275f3607f6ee14f8290721",
+      "spirv-cross": "d615c9f56601193b6363bdaca3d9cc9928753d5434b3565c9f9eb979afe5a815"
+    }
+  },
+  "bnaga": {
+    "url": "https://github.com/Joseluk/bgpu.git",
+    "tag": "bnaga-v0.1.4",
+    "commit": "320d8dc0f6cac5428bd3a4b7a96ba4095af1cdbd"
+  }
+}

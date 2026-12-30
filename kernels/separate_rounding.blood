@@ -1,0 +1,13 @@
+namespace kernels
+
+fn multiply_add(v: simd<f32, 4>) -> f32 {
+    let a = std.simd.f32x4.lane(v, 0u64)
+    let b = std.simd.f32x4.lane(v, 1u64)
+    let c = std.simd.f32x4.lane(v, 2u64)
+    a * b + c
+}
+
+/// @gpu(compute, workgroup: 64)
+pub fn separate_rounding(i: u32, abc: [simd<f32, 4>], mut separate: [f32], count: u32) {
+    if i < count { separate[i] = multiply_add(abc[i]) }
+}

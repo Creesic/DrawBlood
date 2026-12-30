@@ -1,0 +1,9 @@
+namespace kernels
+
+/// @gpu(compute, workgroup: 64)
+@overflow(wrap)
+pub fn add_wrap(lane: u32, a: [u32], b: [u32], mut sum: [u32], count: u32) {
+    if lane < count {
+        sum[lane] = (a[lane] * b[lane]) ^ b[lane]
+    }
+}

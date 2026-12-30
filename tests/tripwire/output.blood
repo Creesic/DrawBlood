@@ -1,0 +1,5 @@
+namespace bnaga.wgsl_out
+
+pub fn write(m: bnaga.Module, info: bnaga.ModuleInfo, flags: u32) -> str fails { Error } {
+    fail .Custom("disabled: wgsl_out.write")
+}

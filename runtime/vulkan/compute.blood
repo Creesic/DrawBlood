@@ -1,0 +1,124 @@
+namespace drawblood_vk
+
+priv fn descriptor(slot: u32) -> bgpu_vk.DescriptorType {
+    if slot == UNIFORM { bgpu_vk.DescriptorType.UNIFORM_BUFFER } else { bgpu_vk.DescriptorType.STORAGE_BUFFER }
+}
+
+priv fn pipeline_for(d: bgpu_vk.Device, layout: bgpu_vk.PipelineLayout, words: [u32]) -> bgpu_vk.Pipeline
+    needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+    let shader = d.create_shader_module(bgpu_vk.ShaderModuleCreateInfo {
+        code_size: words.len() * 4, p_code: bgpu_vk.At.u32_slice(words),
+    })?
+    defer d.destroy_shader_module(shader)
+    let request = bgpu_vk.ComputePipelineCreateInfo {
+        layout, stage: bgpu_vk.PipelineShaderStageCreateInfo {
+            stage: bgpu_vk.ShaderStageFlags.COMPUTE, module: shader,
+            p_name: kernel_name(),
+        },
+    }
+    let pipelines = [bgpu_vk.Pipeline {}]
+    let _ = d.create_compute_pipelines(bgpu_vk.PipelineCache {}, [request], mut pipelines)?
+    pipelines[0]
+}
+
+priv fn dispatch(d: bgpu_vk.Device, family: u32, layout: bgpu_vk.PipelineLayout,
+                 pipeline: bgpu_vk.Pipeline, sets: [bgpu_vk.DescriptorSet], groups: u32)
+    needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+    let pool = d.create_command_pool(bgpu_vk.CommandPoolCreateInfo { queue_family_index: family })?
+    defer d.destroy_command_pool(pool)
+    let list = [bgpu_vk.CommandBuffer {}]
+    d.allocate_command_buffers(bgpu_vk.CommandBufferAllocateInfo {
+        command_pool: pool, command_buffer_count: 1,
+    }, mut list)?
+    let cmd = list[0]
+    d.begin_command_buffer(cmd, bgpu_vk.CommandBufferBeginInfo {
+        flags: bgpu_vk.CommandBufferUsageFlags.ONE_TIME_SUBMIT,
+    })?
+    d.cmd_bind_pipeline(cmd, bgpu_vk.PipelineBindPoint.COMPUTE, pipeline)
+    d.cmd_bind_descriptor_sets(cmd, bgpu_vk.PipelineBindPoint.COMPUTE, layout, 0, sets, [])
+    d.cmd_dispatch(cmd, groups, 1, 1)
+    let host = bgpu_vk.MemoryBarrier {
+        src_access_mask: bgpu_vk.AccessFlags.SHADER_WRITE, dst_access_mask: bgpu_vk.AccessFlags.HOST_READ,
+    }
+    d.cmd_pipeline_barrier(cmd, bgpu_vk.PipelineStageFlags.COMPUTE_SHADER,
+        bgpu_vk.PipelineStageFlags.HOST, bgpu_vk.DependencyFlags {}, [host], [], [])
+    d.end_command_buffer(cmd)?
+    let fence = d.create_fence(bgpu_vk.FenceCreateInfo {})?
+    defer d.destroy_fence(fence)
+    let submit = bgpu_vk.SubmitInfo {}
+    submit.set_command_buffers(list)
+    d.queue_submit(d.get_device_queue(family, 0), [submit], fence)?
+    let _ = d.wait_for_fences([fence], 1, std.u64.MAX)?
+}
+
+priv fn bind_and_run(d: bgpu_vk.Device, family: u32, buffer: bgpu_vk.Buffer, words: [u32], count: u64, groups: u32)
+    needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+    let bindings: Vec<bgpu_vk.DescriptorSetLayoutBinding> = []
+    for slot in 0..OFFSETS.len() {
+        bindings.push(bgpu_vk.DescriptorSetLayoutBinding {
+            binding: slot.to_u32(), descriptor_type: descriptor(slot.to_u32()),
+            descriptor_count: 1, stage_flags: bgpu_vk.ShaderStageFlags.COMPUTE,
+        })
+    }
+    let schema = bgpu_vk.DescriptorSetLayoutCreateInfo {}
+    schema.set_bindings(bindings)
+    let set_layout = d.create_descriptor_set_layout(schema)?
+    bgpu_vk.keep(bindings)
+    defer d.destroy_descriptor_set_layout(set_layout)
+    let layouts = [set_layout]
+    let layout_info = bgpu_vk.PipelineLayoutCreateInfo {}
+    layout_info.set_set_layouts(layouts)
+    let layout = d.create_pipeline_layout(layout_info)?
+    defer d.destroy_pipeline_layout(layout)
+    let pipeline = pipeline_for(d, layout, words)?
+    defer d.destroy_pipeline(pipeline)
+    let sizes = [
+        bgpu_vk.DescriptorPoolSize { ty: descriptor(0), descriptor_count: UNIFORM },
+        bgpu_vk.DescriptorPoolSize { ty: descriptor(UNIFORM), descriptor_count: 1 },
+    ]
+    let pool_info = bgpu_vk.DescriptorPoolCreateInfo { max_sets: 1 }
+    pool_info.set_pool_sizes(sizes)
+    let pool = d.create_descriptor_pool(pool_info)?
+    defer d.destroy_descriptor_pool(pool)
+    let alloc = bgpu_vk.DescriptorSetAllocateInfo { descriptor_pool: pool }
+    alloc.set_set_layouts(layouts)
+    let sets = [bgpu_vk.DescriptorSet {}]
+    d.allocate_descriptor_sets(alloc, mut sets)?
+    for i in 0..OFFSETS.len() {
+        let size = if i == UNIFORM.to_u64() { 16u64 } else { count * STRIDES[i] }
+        let view_info = [bgpu_vk.DescriptorBufferInfo { buffer, offset: OFFSETS[i], range: size }]
+        let write = bgpu_vk.WriteDescriptorSet {
+            dst_set: sets[0], dst_binding: i.to_u32(), descriptor_type: descriptor(i.to_u32()),
+        }
+        write.set_buffer_info(view_info)
+        d.update_descriptor_sets([write], [])
+    }
+    dispatch(d, family, layout, pipeline, sets, groups)?
+}
+
+// Four disjoint, aligned slices of one coherent allocation. Queue submission
+// publishes host writes. The compute-to-host barrier and fence precede readback.
+fn compute(d: bgpu_vk.Device, family: u32, props: bgpu_vk.PhysicalDeviceMemoryProperties,
+           words: [u32], upload: [u8], count: u64, groups: u32) -> Vec<u8> needs { bgpu_vk.Driver } fails { bgpu_vk.Error, Unavailable } {
+    let usage = bgpu_vk.BufferUsageFlags.STORAGE_BUFFER.or(bgpu_vk.BufferUsageFlags.UNIFORM_BUFFER)
+    let buffer = d.create_buffer(bgpu_vk.BufferCreateInfo { size: TOTAL_BYTES, usage })?
+    defer d.destroy_buffer(buffer)
+    let req = d.get_buffer_memory_requirements(buffer)
+    let wanted = bgpu_vk.MemoryPropertyFlags.HOST_VISIBLE.or(bgpu_vk.MemoryPropertyFlags.HOST_COHERENT)
+    for i in 0..props.memory_type_count {
+        if req.memory_type_bits & (1u32 << i) == 0 || !props.memory_types[i.to_u64()].property_flags.contains(wanted) { continue }
+        let memory = d.allocate_memory(bgpu_vk.MemoryAllocateInfo {
+            memory_type_index: i, allocation_size: req.size,
+        })?
+        defer d.free_memory(memory)
+        d.bind_buffer_memory(buffer, memory, 0)?
+        let mapped = d.map_memory(memory, 0, bgpu_vk.WHOLE_SIZE, bgpu_vk.MemoryMapFlags {})?
+        defer d.unmap_memory(memory)
+        mapped.upload_u8(upload)
+        if groups != 0 { bind_and_run(d, family, buffer, words, count, groups)? }
+        let result = Vec.filled(TOTAL_BYTES, 0u8)
+        mapped.download_u8(mut result)
+        return result
+    }
+    fail Unavailable { why: "coherent host-visible memory" }
+}
