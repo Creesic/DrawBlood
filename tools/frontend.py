@@ -22,7 +22,7 @@ def splice(path, anchor, replacement):
     path.write_text(text.replace(anchor, replacement), encoding="utf8")
 
 
-def stage_compiler(base):
+def stage_compiler(base, target):
     pin = LOCK["blood"]
     if not SOURCE.exists():
         run("git", "clone", "--depth", "1", "--branch", "v" + pin["version"],
@@ -33,20 +33,21 @@ def stage_compiler(base):
     members = ["compiler", "pkg/core", "pkg/verify", "pkg/binfmt", "pkg/diff"]
     for member in members:
         shutil.copytree(SOURCE / member, base / member)
-    stage_bnaga(base / "pkg/bnaga", "spv")
-    # Attach SPIR-V NoContraction at the arithmetic result ID while the
-    # writer still knows the operand type. The SIMD subset uses explicit splats.
-    binary = "    put(mut b.body, code, [ty, id, x, y])"
-    splice(base / "pkg/bnaga/spv/expr.blood", binary,
-           "    if float && op is .Add | .Subtract | .Multiply | .Divide { decorate(mut w, id, 42, []) }\n" + binary)
-    # Workgroup arrays use implicit layout in core Vulkan. The checked subset
-    # keeps these fixed-size tiles distinct from runtime storage arrays.
-    stride = "if !has_bool { decorate(mut w, id, DECO_ARRAY_STRIDE, [stride]) }"
-    splice(base / "pkg/bnaga/spv/types.blood", stride, """let shared_tile = false
-                for g in m.globals {
-                    if g.space is .WorkGroup && g.ty.ix == ty.ix { shared_tile = true }
-                }
-                if !has_bool && !shared_tile { decorate(mut w, id, DECO_ARRAY_STRIDE, [stride]) }""")
+    stage_bnaga(base / "pkg/bnaga", target)
+    if target == "spv":
+        # Attach SPIR-V NoContraction at the arithmetic result ID while the
+        # writer still knows the operand type. The SIMD subset uses explicit splats.
+        binary = "    put(mut b.body, code, [ty, id, x, y])"
+        splice(base / "pkg/bnaga/spv/expr.blood", binary,
+               "    if float && op is .Add | .Subtract | .Multiply | .Divide { decorate(mut w, id, 42, []) }\n" + binary)
+        # Workgroup arrays use implicit layout in core Vulkan. The checked subset
+        # keeps these fixed-size tiles distinct from runtime storage arrays.
+        stride = "if !has_bool { decorate(mut w, id, DECO_ARRAY_STRIDE, [stride]) }"
+        splice(base / "pkg/bnaga/spv/types.blood", stride, """let shared_tile = false
+                    for g in m.globals {
+                        if g.space is .WorkGroup && g.ty.ix == ty.ix { shared_tile = true }
+                    }
+                    if !has_bool && !shared_tile { decorate(mut w, id, DECO_ARRAY_STRIDE, [stride]) }""")
     members.append("pkg/bnaga")
     (base / "workspace.blood").write_text("Workspace { members: " + json.dumps(members) + " }\n")
     shutil.copyfile(SOURCE / "package.blood", base / "package.blood")
@@ -71,18 +72,19 @@ def stage_compiler(base):
         declarations.append(declaration)
     (adapter / "simd.blood").write_text(
         "namespace blood.gpu\nconst SIMD_DECLS: str = " + json.dumps("\n".join(declarations)) + "\n")
-    for file in ("common.blood", "spv.blood"):
+    for file in ("common.blood", f"{target}.blood"):
         shutil.copyfile(WRITERS / file, adapter / file)
         splice(adapter / file, "namespace drawblood", "namespace blood.gpu")
 
 
-def compiler():
-    prepare(["spv"])
+def compiler(target="spv"):
+    require(target in ("spv", "msl"), "unknown GPU writer")
+    prepare([target])
     sources = [Path(__file__), ROOT / "tools/probe.py", ROOT / "toolchain.lock.json", GROUP_OPS,
-               WRITERS / "common.blood", WRITERS / "spv.blood", *sorted(FRONTEND.glob("*.blood")),
+               WRITERS / "common.blood", WRITERS / f"{target}.blood", *sorted(FRONTEND.glob("*.blood")),
                *sorted((ROOT / "tests/tripwire").glob("*.blood"))]
     key = hashlib.sha256("".join(sha(p) for p in sources).encode()).hexdigest()
-    cache = BUILD / "compilers" / key
+    cache = BUILD / "compilers" / target / key
     cache.mkdir(exist_ok=True, parents=True)
     exe = cache / "drawblood.exe"
     stamp = cache / "sha256"
@@ -90,8 +92,12 @@ def compiler():
         return exe
     base = Path(tempfile.mkdtemp(dir=BUILD))
     print(f"Building the Blood compiler with GPU support in {base}", flush=True)
-    stage_compiler(base)
+    stage_compiler(base, target)
     run(BLOOD, "build", "blood.drive.main", "--db", base / "db", "--offline",
         "--no-color", "-o", exe, cwd=base)
+    if target == "msl":
+        # The private compiler staging tree can exceed a gigabyte. Cache
+        # only the linked tool after success. Leave failures for diagnosis.
+        shutil.rmtree(base)
     stamp.write_text(sha(exe))
     return exe

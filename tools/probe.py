@@ -16,8 +16,12 @@ BLOOD = Path(os.environ.get("BLOOD_EXE", r"G:\xr\out\blood-0.0.28\bin\blood.exe"
 BGPU = Path(os.environ.get("DRAWBLOOD_BGPU", WORK / "bgpu"))
 
 
+def command(*args):
+    return list(args) if sys.platform == "darwin" else ["scanopy", "run", "--", *args]
+
+
 def run(*args, cwd=WORK, capture=False):
-    return subprocess.run(["scanopy", "run", "--", *args], cwd=cwd, check=True,
+    return subprocess.run(command(*args), cwd=cwd, check=True,
                           stdout=subprocess.PIPE if capture else None, text=True).stdout
 
 
@@ -26,9 +30,12 @@ def sha(path):
 
 
 def check_toolchain(targets):
-    require(sha(BLOOD) == LOCK["blood"]["exe_sha256"], "Blood binary mismatch")
-    sysroot = BLOOD.parents[1] / "share/blood/std-store/sysroot.k2"
-    require(sha(sysroot) == LOCK["blood"]["sysroot_sha256"], "Blood sysroot mismatch")
+    mac = sys.platform == "darwin"
+    pin = LOCK["blood"]["macos_arm64"] if mac else LOCK["blood"]
+    sysroot = (BLOOD.parent / "std-store/sysroot.k2" if mac else
+               BLOOD.parents[1] / "share/blood/std-store/sysroot.k2")
+    require(sha(BLOOD) == pin["exe_sha256"], "Blood binary mismatch")
+    require(sha(sysroot) == pin["sysroot_sha256"], "Blood sysroot mismatch")
     if "spv" in targets:
         for name, digest in LOCK["vulkan_sdk"]["tools_sha256"].items():
             tool = shutil.which(name)

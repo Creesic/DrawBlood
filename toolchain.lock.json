@@ -2,6 +2,11 @@
   "blood": {
     "version": "0.0.28",
     "release_commit": "c3b7430d145ebedb7248e0b92a86780d14c8c211",
+    "macos_arm64": {
+      "tar_sha256": "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1",
+      "exe_sha256": "b08e3888f5d24aa9f7974c3585361fc6866b51a3793bbb1fc89dbab342969eef",
+      "sysroot_sha256": "45f981a375f500ed45ed8af5016018772120a369737050a3680d7c094410c64c"
+    },
     "windows_x86_64_zip_sha256": "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b",
     "exe_sha256": "e2a1d678905cff4d0b4b49f8431a51142958643cea372db82a0faef96617b911",
     "sysroot_sha256": "b5b54f295186a3fd3229033d2c511e9154beed105130938e4dd8d32069bfaa0d"

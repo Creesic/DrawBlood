@@ -13,7 +13,7 @@ import tempfile
 
 from compile_gpu import compile_kernel
 from frontend import BUILD, GROUP_OPS, compiler
-from probe import LOCK, rejected, sha
+from probe import command, LOCK, rejected, sha
 from verify import check_collective, require
 from vulkan import OUT, build_host, check_group_features, dispatch, stage_host
 
@@ -159,9 +159,9 @@ def negative_cases(tool, work):
         folder = work / f"negative-{i}"
         folder.mkdir()
         (folder / "kernel.blood").write_bytes(source(entry, before, after))
-        result = subprocess.run(["scanopy", "run", "--", tool, "gpu-group"], cwd=folder,
+        result = subprocess.run(command(tool, "gpu-group"), cwd=folder,
                                 capture_output=True, text=True, timeout=30)
-        require(result.returncode and why in result.stderr and not any(folder.glob("*.spv")),
+        require(result.returncode and why in result.stderr and not any(folder.glob("*.spv")) and not any(folder.glob("*.metal")),
                 f"expected refusal {why}, got {result.stderr}")
         diagnostics.append(result.stderr.strip())
     return diagnostics

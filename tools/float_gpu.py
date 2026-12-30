@@ -11,7 +11,7 @@ import tempfile
 
 from compile_gpu import compile_kernel
 from frontend import BUILD, compiler
-from probe import BLOOD, LOCK, ROOT, rejected, run, sha, verify_bundle
+from probe import command, BLOOD, LOCK, ROOT, rejected, run, sha, verify_bundle
 from verify import check_spv, require
 from vulkan import OUT, VECTORS, build_host, dispatch, stage_host
 
@@ -153,11 +153,11 @@ def negative_cases(work, tool, sources):
         base.mkdir()
         source = sources[name].replace(old, new)
         (base / "kernel.blood").write_bytes(source)
-        proc = subprocess.run(["scanopy", "run", "--", tool, "gpu-float"], cwd=base,
+        proc = subprocess.run(command(tool, "gpu-float"), cwd=base,
                               capture_output=True, text=True, timeout=30)
         at = source.index(span)
         require(proc.returncode == 1 and reason in proc.stderr and f"byte {at}:" in proc.stderr
-                and not list(base.glob("*.spv")), f"expected {reason} at {at}, got {proc.stderr}")
+                and not any(base.glob("*.spv")) and not any(base.glob("*.metal")), f"expected {reason} at {at}, got {proc.stderr}")
         diagnostics.append(proc.stderr.strip())
     return diagnostics
 

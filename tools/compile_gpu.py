@@ -8,14 +8,14 @@ import sys
 import tempfile
 
 from frontend import BUILD, compiler
-from probe import BLOOD, LOCK, ROOT, run, sha, verify_bundle
+from probe import command, BLOOD, LOCK, ROOT, run, sha, verify_bundle
 from verify import check_spv, fixture, require
 from vulkan import OUT, VECTORS, stage_host, build_host, pack, run_case
 
 DEFAULT = ROOT / "kernels/add_wrap.blood"
 
 
-def compile_kernel(tool, base, source, layout, opcode):
+def checked_kernel(tool, base, source, layout):
     base.mkdir()
     kernel = base / "kernel.blood"
     kernel.write_bytes(source)
@@ -25,6 +25,11 @@ def compile_kernel(tool, base, source, layout, opcode):
     command = "gpu-float" if layout["math"] == "strict-f32" else "gpu"
     run(tool, "gpu-group" if "collective" in layout else command, cwd=base)
     require(kernel.read_bytes() == source, "kernel changed while compiling")
+    return kernel
+
+
+def compile_kernel(tool, base, source, layout, opcode):
+    kernel = checked_kernel(tool, base, source, layout)
     spv = base / (layout["entry"] + ".spv")
     asm = spv.with_suffix(".spvasm")
     reflect = spv.with_suffix(".reflect.json")
@@ -97,8 +102,8 @@ def negative_cases(tool, base, text):
         work = base / f"invalid-{i}"
         work.mkdir()
         (work / "kernel.blood").write_text(source, encoding="utf8")
-        result = subprocess.run(["scanopy", "run", "--", tool, "gpu"], cwd=work, capture_output=True, text=True)
-        require(result.returncode and why in result.stderr and not (work / "add_wrap.spv").exists(),
+        result = subprocess.run(command(tool, "gpu"), cwd=work, capture_output=True, text=True)
+        require(result.returncode and why in result.stderr and not any(work.glob("*.spv")) and not any(work.glob("*.metal")),
                 f"expected refusal {why}, got {result.stderr}")
         diagnostics.append(result.stderr.strip())
         (work / "diagnostic.txt").write_text(result.stderr)

@@ -1,9 +1,67 @@
 # DrawBlood
 
-DrawBlood compiles a restricted Blood compute function into SPIR-V 1.5
-for Vulkan 1.2. The Windows suite checks RTX 4090 results against CPU
-references. Metal source generation is covered by the separate hand-built
-Phase 0 test. Neither path uses WGSL.
+DrawBlood compiles restricted Blood compute functions to SPIR-V 1.5 for
+Vulkan 1.2 or directly to Metal Shading Language 2.4 for Apple silicon.
+Both backends use the same checked kernel definitions and bnaga validation.
+The Metal compiler stages only the MSL writer. Neither path uses WGSL.
+
+## Apple silicon · Native Metal
+
+Use Python 3.10 or newer, Git and Xcode with its Metal toolchain installed.
+Run from this directory. If needed, set `DEVELOPER_DIR` to the Developer
+directory of your preferred Xcode installation. The launcher also checks
+Xcode and Xcode-beta locally without changing the system selection.
+
+~~~sh
+./mac.sh --smoke
+./mac.sh
+~~~
+
+The smoke test runs the four WGSL tripwires, builds the fixed-capacity
+`add_wrap` probe, compiles it offline with Apple's tools and dispatches two
+complete 64-thread groups for 65 values. The checks include immutable inputs,
+alignment padding and 67 guard words. Missing hardware fails the run.
+
+The full test also builds a cached Metal-only extension of Blood and runs
+all nine source fixtures, including the separate-rounding check and two
+dependent passes. Four reduction and atomic kernels run at seven sizes
+from zero to 65,537 inputs. Each nonempty case repeats three times. The
+tests check invalid source diagnostics, CPU results and full readbacks.
+The Metal writer reserves buffer 4 for dynamic array byte counts. The
+packager specifies the shared tile index and disables floating point
+contraction before compiling each metallib.
+
+[The harness](tools/metal.py) downloads the pinned Blood and bnaga tools on
+first use. It verifies the archive, executable, sysroot and source revisions.
+The [native bridge](runtime/metal/compute.m) loads the libraries, checks
+pipeline reflection and submits serial compute encoders with tracked shared
+storage. The test run enables Metal API and GPU validation. Each fresh run
+prints a folder with `result.json`, dispatch manifests, hashes, generated
+source, libraries, validation logs and readbacks. The default cache root is
+`~/Library/Caches/DrawBlood`. Use an absolute `DRAWBLOOD_MAC_DIR` to move it.
+
+### Replay Buddy on Metal
+
+A local four-file capture can be used directly with `--capture`. To generate
+one from a sibling Buddy checkout, install NumPy and use a Rust toolchain
+that builds Buddy. The helper reads the original avatar and the sit-and-stand
+motion. It stages a copy of the exporter to handle sparse blink deltas and
+untextured mesh parts, then runs Buddy's tissue fit. Choose a new directory
+for the capture. Assets and recordings stay outside both repositories.
+
+~~~sh
+capture="$HOME/Library/Caches/DrawBlood/buddy-capture"
+RUSTUP_TOOLCHAIN=1.96.1 python3 tools/capture_macos.py ../buddy "$capture"
+./mac.sh --capture "$capture"
+~~~
+
+This reuses the Phase 5 reference solver and physics checks. It compares
+600 steps of prediction, neighbor gathering, seat projection and velocity
+recovery against native Blood. A second run with validation off must reproduce
+the validated history and final buffers byte for byte. GPU times cover each
+four-pass command buffer and exclude animation, host upload, CPU readback and
+rendering. They measure this standalone experiment on the original Buddy
+avatar. The desktop app and Shark renderer remain separate.
 
 ## Phase 6 · Workgroup reductions and atomics
 
@@ -220,7 +278,7 @@ Find the last successful results.json in the printed addition or custom
 output folder, alongside the source, disassembly, reflection and per-case
 logs. Failed runs keep their own work directory printed at startup.
 
-## Reproduce on this workstation
+## Reproduce on the Windows workstation
 
 Run in PowerShell from the DrawBlood directory. The launcher uses the local
 G: build-path configuration, four Blood workers, Python 3.12, Git and the
@@ -311,6 +369,6 @@ The sum slice reserves 132 words initialized to 0xDEADBEEF. Only its first
 disjoint regions of one allocation. A compute-to-host barrier and a fence
 precede readback.
 
-Apple compilation, device execution and Metal lowering for source kernels are deferred.
+For Apple compilation, device execution and source kernels, see the native Metal instructions above.
 
 See the [implementation plan](docs/Blood-GPU-Plan.md) for the remaining stages.
