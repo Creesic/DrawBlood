@@ -49,14 +49,15 @@ priv fn parameters(mut m: bnaga.Module, mut f: bnaga.Function) -> (bnaga.ExprId,
     (f.exprs.push(.FunctionArgument(0), s), params)
 }
 
-fn setup(mut m: bnaga.Module, mut f: bnaga.Function, size: bnaga.ArraySize) -> Inputs {
+fn setup(mut m: bnaga.Module, mut f: bnaga.Function, size: bnaga.ArraySize, ring: bool = false) -> Inputs {
     let (gid, params) = parameters(mut m, mut f)
     let word = m.types.insert(.None, .Scalar(bnaga.U32), bnaga.Span {})
     let data = m.types.insert(.None, .Array { base: word, size, stride: 4 }, bnaga.Span {})
-    let a = resource(mut m, mut f, "a", data, .Storage { access: bnaga.ACCESS_LOAD })
-    let b = resource(mut m, mut f, "b", data, .Storage { access: bnaga.ACCESS_LOAD })
+    let a = resource(mut m, mut f, if ring { "sum" } else { "a" }, data, .Storage { access: bnaga.ACCESS_LOAD })
+    let b = if ring { a } else { resource(mut m, mut f, "b", data, .Storage { access: bnaga.ACCESS_LOAD }) }
     // bnaga rejects write-only storage declarations. Check actual uses below.
-    let sum = resource(mut m, mut f, "sum", data, .Storage { access: bnaga.ACCESS_LOAD | bnaga.ACCESS_STORE })
+    let sum = resource(mut m, mut f, if ring { "ring" } else { "sum" }, data,
+                       .Storage { access: bnaga.ACCESS_LOAD | bnaga.ACCESS_STORE })
     let p = resource(mut m, mut f, "params", params, .Uniform)
 
     Inputs { gid, a, b, sum, params: p }

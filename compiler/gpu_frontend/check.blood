@@ -4,6 +4,7 @@ priv struct Problem { at: u32, why: str }
 
 priv struct Kernel {
     def: blood.Def
+    ring: bool = false
     starts: Vec<u32>
     ends: Vec<u32>
 }
@@ -11,8 +12,9 @@ priv struct Kernel {
 // Single closed entry. External names and services have no GPU implementations.
 priv fn checked(source: str) -> Kernel fails { Problem, blood.Rejected, blood.Unsupported } {
     let tree = blood.parse(source)?
-    if tree.items.len() != 1 || tree.items[0].name != ENTRY || tree.ns != "kernels" {
-        fail Problem { at: 0, why: "expected one kernels.add_wrap entry" }
+    if tree.items.len() != 1 || tree.ns != "kernels"
+        || (tree.items[0].name != ENTRY && tree.items[0].name != "ring_sum") {
+        fail Problem { at: 0, why: "expected one kernels.add_wrap or kernels.ring_sum entry" }
     }
     if tree.docs.len() != 1 || !tree.docs[0].text.contains("@gpu(compute, workgroup: 64)") {
         fail Problem { at: 0, why: "expected /// @gpu(compute, workgroup: 64)" }
@@ -31,7 +33,8 @@ priv fn checked(source: str) -> Kernel fails { Problem, blood.Rejected, blood.Un
     let .Checked { checked: item, .. } = result else {
         fail Problem { at: tree.items[0].head, why: "Blood type check failed" }
     }
-    Kernel { def: item.def.clone(), starts: p.expr_offsets.clone(), ends: p.expr_ends.clone() }
+    Kernel { def: item.def.clone(), ring: tree.items[0].name == "ring_sum",
+             starts: p.expr_offsets.clone(), ends: p.expr_ends.clone() }
 }
 
 priv fn load() -> Kernel needs { std.sys.Fs } fails { Problem } {

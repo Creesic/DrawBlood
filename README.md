@@ -5,6 +5,33 @@ for Vulkan 1.2. The Windows suite runs the same source on the CPU and
 RTX 4090. Metal source generation is covered by the separate hand-built
 Phase 0 test. Neither path uses WGSL.
 
+## Phase 4 · Chain two dispatches
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase4.ps1 -Replays 16
+~~~
+
+The [two-pass test](tools/chain_gpu.py) compiles [add_wrap](kernels/add_wrap.blood)
+and [ring_sum](kernels/ring_sum.blood) independently. Each uses three
+workgroups of 64 threads for 129 elements. The second kernel adds each
+sum to its next neighbor, crossing workgroup boundaries at 63 and 127
+and wrapping from 128 to 0. Under the invocation guard, `i + 1` cannot
+exceed `count`, so the compiler lowers the modulo to a compare and select.
+
+The host checks the shader bindings against reflection, maps each binding
+to an aligned slice and rejects missing inputs, aliases and repeated writers.
+When a pass reads a previous output, the [Vulkan runtime](runtime/vulkan/compute.blood)
+records a compute write-to-read barrier for that slice. Here the two passes
+share 516 bytes of sums.
+
+The runtime uploads once, records one command buffer and reuses it with
+the same allocation, pipelines, descriptors and fence. Each replay waits
+for the entire pair to finish before resubmission. The inputs stay fixed.
+Only the final replay is read back. The test compares both outputs with
+native Blood and the fixture, including 67 guard words per output, all
+inputs and the alignment gaps. The printed `chain` directory contains
+the results, command trace, validation log and both shader bundles.
+
 ## Phase 3 · Run floating-point kernels
 
 ~~~powershell

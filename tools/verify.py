@@ -83,7 +83,11 @@ def check_spv(layout, reflection, asm, opcode="OpIAdd"):
             and before.count("OpLoad") == 2, "unguarded input load or wrong condition")
     body, _ = after.split(f"{merge} = OpLabel")
     loads = body.count("OpLoad")
-    if layout.get("math") == "strict-f32":
+    if layout["entry"] == "ring_sum":
+        require(loads == 2 and body.count("OpIAdd") == 2 and body.count("OpIEqual") == 1
+                and body.count("OpSelect ") == 1, "expected guarded ring successor and wrapping sum")
+        valid_loads = True
+    elif layout.get("math") == "strict-f32":
         arithmetic = re.findall(r"(%\d+) = (OpF(?:Add|Sub|Mul|Div)) (%\d+)", body)
         precise = set(re.findall(r"OpDecorate (%\d+) NoContraction", asm))
         require(arithmetic and all(result in precise for result, _, _ in arithmetic)

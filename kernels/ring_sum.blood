@@ -1,0 +1,9 @@
+namespace kernels
+
+/// @gpu(compute, workgroup: 64)
+@overflow(wrap)
+pub fn ring_sum(i: u32, sum: [u32], mut ring: [u32], count: u32) {
+    if i < count {
+        ring[i] = sum[i] + sum[(i + 1u32) % count]
+    }
+}

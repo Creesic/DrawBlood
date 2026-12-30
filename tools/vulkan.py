@@ -103,19 +103,56 @@ def mismatch(offsets, reference, observed, count, records):
     return None
 
 
-def build_host(base, layout, offsets, length):
-    entry = layout["entry"]
+def pass_table(layout, passes):
+    # Resource order defines allocation slices. Shader-local binding order
+    # comes from each verified manifest and can differ between passes.
+    resources = {b["name"]: i for i, b in enumerate(layout["bindings"])}
+    require(len(resources) == len(layout["bindings"]) and passes, "duplicate resources or empty chain")
+    initialized = {b["name"] for b in layout["bindings"] if b["access"] != "write"}
+    rows = []
+    for stage in passes:
+        entry = stage["entry"]
+        require(re.fullmatch(r"[a-z][a-z0-9_]*", entry), "invalid entry")
+        slots = []
+        writes = []
+        for n, binding in enumerate(stage["bindings"]):
+            name = binding["name"]
+            require(name in resources and binding["set"] == 0 and binding["binding"] == n, "missing binding")
+            slot = resources[name]
+            spec = layout["bindings"][slot]
+            require(slot not in slots and binding["stride"] == spec["stride"], "alias or stale stride")
+            slots.append(slot)
+            access = binding["access"]
+            if slot == len(resources) - 1:
+                require(access == "uniform", "expected params")
+            elif access == "write":
+                require(name not in initialized, "resource already initialized")
+                writes.append(name)
+            else:
+                require(access == "read" and name in initialized, "read before write")
+        require(len(writes) == 1 and len(resources) - 1 in slots, "expected one output and params")
+        initialized.update(writes)
+        rows.append(f'Pass {{ entry: bgpu_vk.CStrPtr.of(c"{entry}"), words: read_shader("{entry}.spv")?, '
+                    f'slots: {slots}, output: {resources[writes[0]]} }}')
+    require(len(initialized) == len(resources), "unwritten output")
+    return ",\n".join(rows)
+
+
+def build_host(base, layout, offsets, length, passes=None, replays=1):
     strides = layout.get("strides", [4, 4, 4])
-    require(re.fullmatch(r"[a-z][a-z0-9_]*", entry) and len(offsets) == len(strides) + 1,
-            "invalid kernel name or binding count")
+    require(len(offsets) == len(strides) + 1 == len(layout["bindings"]) and 1 <= replays <= 10000,
+            "invalid binding or replay count")
+    require(strides == [b["stride"] for b in layout["bindings"][:-1]], "host stride mismatch")
+    table = pass_table(layout, [layout] if passes is None else passes)
     sizes = [layout["capacity"] * stride for stride in strides] + [16]
     for offset, size, end in zip(offsets, sizes, offsets[1:] + [length]):
         require(0 <= offset < offset + size <= end, "short or overlapping binding")
     (base / "pkg/drawblood_vk/layout.blood").write_text(
         f"namespace drawblood_vk\nconst OFFSETS: [u64; {len(offsets)}] = {offsets}\n"
         f"const STRIDES: [u64; {len(strides)}] = {strides}\nconst UNIFORM: u32 = {len(strides)}\n"
-        f'const SHADER: str = "{entry}.spv"\n'
-        f'fn kernel_name() -> bgpu_vk.CStrPtr {{ bgpu_vk.CStrPtr.of(c"{entry}") }}\n'
+        f"const REPLAYS: u32 = {replays}\n"
+        "fn load_passes() -> Vec<Pass> needs { std.sys.Fs } fails { Unavailable, std.sys.IoError } {\n"
+        f"    [{table}]\n}}\n"
         f"const TOTAL_BYTES: u64 = {length}\nconst CAPACITY: u64 = {layout['capacity']}\n"
         f"const DYNAMIC: bool = {str(layout.get('dynamic', False)).lower()}\n")
     exe = base / "drawblood_vk.exe"
@@ -125,8 +162,12 @@ def build_host(base, layout, offsets, length):
 
 
 def dispatch(base, exe, report, offsets, case):
-    report.update(offsets=offsets, shader_sha256=sha(base / (report["pass"] + ".spv")),
-                  vectors_sha256=sha(VECTORS), workgroup=[64, 1, 1], groups=[case["groups_x"], 1, 1])
+    if "passes" in report:
+        report["shader_sha256"] = {name: sha(base / (name + ".spv")) for name in report["passes"]}
+    else:
+        report["shader_sha256"] = sha(base / (report["pass"] + ".spv"))
+    report.update(offsets=offsets, vectors_sha256=sha(VECTORS), workgroup=[64, 1, 1],
+                  groups=[case["groups_x"], 1, 1])
     (base / "vk_layer_settings.txt").write_text(
         "khronos_validation.validate_sync = true\n"
         "khronos_validation.debug_action = VK_DBG_LAYER_ACTION_LOG_MSG\n"

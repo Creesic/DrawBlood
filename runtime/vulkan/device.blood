@@ -61,22 +61,27 @@ priv fn open_device(instance: bgpu_vk.Instance, gpu: Adapter) -> bgpu_vk.Device 
     bgpu_vk.Device.load(instance, handle, bgpu_vk.API_VERSION_1_2)?
 }
 
-priv fn run() needs { bgpu_vk.Driver, std.sys.Fs, std.sys.Stdio }
-    fails { bgpu_vk.Error, bgpu_vk.LoadError, Unavailable, std.sys.IoError } {
-    let bytes = std.sys.Fs.read(SHADER)?
-    let upload = std.sys.Fs.read("upload.bin")?
-    if bytes.len() < 20 || bytes.len() % 4 != 0 || upload.len() != TOTAL_BYTES {
-        fail Unavailable { why: "invalid input length" }
-    }
+fn read_shader(path: str) -> Vec<u32> needs { std.sys.Fs } fails { Unavailable, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() < 20 || bytes.len() % 4 != 0 { fail Unavailable { why: "invalid shader length" } }
     let words: Vec<u32> = []
     for i in 0..bytes.len() / 4 {
         let k = i * 4
         words.push(bytes[k].to_u32() | bytes[k+1].to_u32() << 8 | bytes[k+2].to_u32() << 16 | bytes[k+3].to_u32() << 24)
     }
+    if words[0] != 0x07230203 { fail Unavailable { why: "invalid SPIR-V header" } }
+    words
+}
+
+priv fn run() needs { bgpu_vk.Driver, std.sys.Fs, std.sys.Stdio }
+    fails { bgpu_vk.Error, bgpu_vk.LoadError, Unavailable, std.sys.IoError } {
+    let passes = load_passes()?
+    let upload = std.sys.Fs.read("upload.bin")?
+    if upload.len() != TOTAL_BYTES { fail Unavailable { why: "invalid input length" } }
     let n = OFFSETS[UNIFORM.to_u64()]
     let count = upload[n].to_u64() | upload[n+1].to_u64() << 8 | upload[n+2].to_u64() << 16 | upload[n+3].to_u64() << 24
-    if words[0] != 0x07230203 || count > CAPACITY || (!DYNAMIC && count != CAPACITY) {
-        fail Unavailable { why: "invalid SPIR-V header or element count" }
+    if count > CAPACITY || (!DYNAMIC && count != CAPACITY) {
+        fail Unavailable { why: "invalid element count" }
     }
     let groups = ((count + 63) / 64).to_u32()
     std.sys.Stdio.eprintln("GROUPS|$groups")
@@ -88,7 +93,7 @@ priv fn run() needs { bgpu_vk.Driver, std.sys.Fs, std.sys.Stdio }
     let device = open_device(instance, gpu)?
     defer device.destroy_device()
     let properties = instance.get_physical_device_memory_properties(gpu.physical)
-    let result = compute(device, gpu.family, properties, words, upload, count, groups)?
+    let result = compute(device, gpu.family, properties, passes, upload, count, groups)?
     std.sys.Fs.write("readback.bin", result)?
 }
 

@@ -8,19 +8,19 @@ priv fn problem(k: Kernel, e: std.meta.Expr, move why: str) -> Problem {
     Problem { at: k.starts[e.id], why }
 }
 
-priv fn signature(d: blood.Def, func: blood.DefFn) fails { Problem } {
-    if func.params.len() != 5 || func.type_params.len() != 0 || !(d.types[func.ret.id] is .Unit)
+priv fn signature(d: blood.Def, func: blood.DefFn, output: u32) fails { Problem } {
+    if func.params.len() != output.to_u64() + 2 || func.type_params.len() != 0 || !(d.types[func.ret.id] is .Unit)
         || func.services.len() != 0 || func.errors.len() != 0 || func.pre.len() != 0 || func.post.len() != 0 {
-        fail Problem { at: 0, why: "expected (id, input, input, mut output, count) without effects" }
+        fail Problem { at: 0, why: "expected (id, inputs, mut output, count) without effects" }
     }
-    for i in 0..5 {
+    for i in 0..func.params.len() {
         let param = func.params[i]
         let ty = match param.binder {
-            .View { ty } if i != 3 => ty
-            .Mut { ty } if i == 3 => ty
+            .View { ty } if i != output.to_u64() => ty
+            .Mut { ty } if i == output.to_u64() => ty
             _ => fail Problem { at: 0, why: "only the output slice must be mutable" }
         }
-        let element = if i == 0 || i == 4 { ty } else {
+        let element = if i == 0 || i == output.to_u64() + 1 { ty } else {
             let .Slice { elem } = d.types[ty.id] else { fail Problem { at: 0, why: "expected storage slice" } }
             elem
         }
@@ -46,17 +46,37 @@ priv fn indexed(k: Kernel, e: std.meta.Expr) -> u32 fails { Problem } {
     fail problem(k, e, "index must be the guarded invocation ID")
 }
 
+@derive(Copy)
+priv struct Indices { id: bnaga.ExprId, count: bnaga.ExprId, zero: bnaga.ExprId, one: bnaga.ExprId }
+
+// Under id < count, id + 1 cannot overflow and is at most count.
+// The remainder therefore needs only a comparison and a select.
+priv fn read_index(k: Kernel, e: std.meta.Expr, ix: Indices, mut f: bnaga.Function) -> bnaga.ExprId fails { Problem } {
+    if k.def.exprs[e.id] is .Param { index: 0 } { return ix.id }
+    if k.ring && k.def.exprs[e.id] is .Binary { op: .Rem, lhs, rhs }
+        && k.def.exprs[rhs.id] is .Param { index: 3 }
+        && k.def.exprs[lhs.id] is .Binary { op: .Add, lhs: base, rhs: step }
+        && k.def.exprs[base.id] is .Param { index: 0 }
+        && k.def.exprs[step.id] is .Lit { lit: .U32 { value: 1 } } {
+        let next = f.exprs.push(.Binary { op: .Add, left: ix.id, right: ix.one }, span(k, lhs))
+        let wrap = f.exprs.push(.Binary { op: .Equal, left: next, right: ix.count }, span(k, e))
+        return f.exprs.push(.Select { condition: wrap, accept: ix.zero, reject: next }, span(k, e))
+    }
+    fail problem(k, e, "index must be the guarded invocation ID or a proven ring successor")
+}
+
 // Only entered below a proven id < count guard. Use resolved parameter IDs,
 // never identifier text, to select the resources and preserve operand order.
-priv fn value_of(k: Kernel, e: std.meta.Expr, inputs: Inputs, i: bnaga.ExprId,
+priv fn value_of(k: Kernel, e: std.meta.Expr, inputs: Inputs, ix: Indices,
                  mut f: bnaga.Function) -> bnaga.ExprId fails { Problem } {
     let s = span(k, e)
     match k.def.exprs[e.id] {
-        .Index { .. } => {
-            let slot = indexed(k, e)?
-            if slot != 1 && slot != 2 { fail problem(k, e, "only the two input slices may be read") }
+        .Index { base: src, index } => {
+            let .Param { index: slot } = k.def.exprs[src.id] else { fail problem(k, e, "expected input slice") }
+            if slot != 1 && (k.ring || slot != 2) { fail problem(k, e, "only input slices may be read") }
             let base = if slot == 1 { inputs.a } else { inputs.b }
-            let pointer = f.exprs.push(.Access { base, index: i }, s)
+            let at = read_index(k, index, ix, mut f)?
+            let pointer = f.exprs.push(.Access { base, index: at }, s)
             f.exprs.push(.Load { pointer }, s)
         }
         .Binary { op, lhs, rhs } => {
@@ -69,8 +89,8 @@ priv fn value_of(k: Kernel, e: std.meta.Expr, inputs: Inputs, i: bnaga.ExprId,
                 .BitOr => .InclusiveOr
                 _ => fail problem(k, e, "unsupported u32 operation")
             }
-            let left = value_of(k, lhs, inputs, i, mut f)?
-            let right = value_of(k, rhs, inputs, i, mut f)?
+            let left = value_of(k, lhs, inputs, ix, mut f)?
+            let right = value_of(k, rhs, inputs, ix, mut f)?
             f.exprs.push(.Binary { op: binary, left, right }, s)
         }
         _ => fail problem(k, e, "expected a guarded input load or u32 binary expression")
@@ -79,30 +99,34 @@ priv fn value_of(k: Kernel, e: std.meta.Expr, inputs: Inputs, i: bnaga.ExprId,
 
 priv fn lower(k: Kernel) -> bnaga.Module fails { Problem } {
     let .Fn { func } = k.def.kind else { fail Problem { at: 0, why: "expected function" } }
-    signature(k.def, func)?
+    let output = if k.ring { 2u32 } else { 3u32 }
+    signature(k.def, func, output)?
     let branch = single(k, func.body)?
     let .If { cond, then_branch, else_branch } = k.def.exprs[branch.id] else {
         fail problem(k, branch, "missing invocation guard")
     }
     if !(k.def.exprs[else_branch.id] is .Lit { lit: .Unit }) { fail problem(k, else_branch, "unexpected else branch") }
     let .Binary { op: .Lt, lhs, rhs } = k.def.exprs[cond.id] else { fail problem(k, cond, "expected id < count") }
-    if !(k.def.exprs[lhs.id] is .Param { index: 0 }) || !(k.def.exprs[rhs.id] is .Param { index: 4 }) {
+    if !(k.def.exprs[lhs.id] is .Param { index: 0 })
+        || !(k.def.exprs[rhs.id] is .Param { index: n } && n == output + 1) {
         fail problem(k, cond, "expected id < count")
     }
     let store = single(k, then_branch)?
     let .Assign { place, value } = k.def.exprs[store.id] else { fail problem(k, store, "expected output assignment") }
-    if indexed(k, place)? != 3 { fail problem(k, place, "expected output slice") }
+    if indexed(k, place)? != output { fail problem(k, place, "expected output slice") }
     if !(func.overflow is .Wrap) { fail problem(k, value, "explicit @overflow(wrap) required") }
 
     let m = bnaga.Module {}
     let f = bnaga.Function {}
-    let inputs = setup(mut m, mut f, .Dynamic)
+    let inputs = setup(mut m, mut f, .Dynamic, k.ring)
+    let zero = f.exprs.push(.Literal(.U32(0)), bnaga.Span {})
+    let one = f.exprs.push(.Literal(.U32(1)), bnaga.Span {})
     let i = f.exprs.push(.AccessIndex { base: inputs.gid, index: 0 }, span(k, lhs))
     let field = f.exprs.push(.AccessIndex { base: inputs.params, index: 0 }, span(k, rhs))
     let count = f.exprs.push(.Load { pointer: field }, span(k, rhs))
     let active = f.exprs.push(.Binary { op: .Less, left: i, right: count }, span(k, cond))
     let dst = f.exprs.push(.Access { base: inputs.sum, index: i }, span(k, place))
-    let result = value_of(k, value, inputs, i, mut f)?
+    let result = value_of(k, value, inputs, Indices { id: i, count, zero, one }, mut f)?
     let accept = block(mut f.body, [
         .Emit { start: dst.ix, end: result.ix + 1 },
         .Store { pointer: dst, value: result },
@@ -112,7 +136,7 @@ priv fn lower(k: Kernel) -> bnaga.Module fails { Problem } {
         .If { condition: active, accept, reject: bnaga.Run {} },
         .Return { value: .None },
     ])
-    finish(move m, move f, root)
+    finish(move m, move f, root, if k.ring { "ring_sum" } else { ENTRY })
 }
 
 pub fn compile() -> u8 needs { std.sys.Fs, std.sys.Stdio } {

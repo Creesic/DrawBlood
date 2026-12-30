@@ -1,19 +1,25 @@
 namespace drawblood_vk
 
-priv fn descriptor(slot: u32) -> bgpu_vk.DescriptorType {
-    if slot == UNIFORM { bgpu_vk.DescriptorType.UNIFORM_BUFFER } else { bgpu_vk.DescriptorType.STORAGE_BUFFER }
+// Shader binding index -> allocation slice. Each pass has one output and
+// reads the other slices. The host generator checks single-writer ordering.
+struct Pass {
+    entry: bgpu_vk.CStrPtr, words: Vec<u32>, slots: Vec<u64>, output: u64
 }
 
-priv fn pipeline_for(d: bgpu_vk.Device, layout: bgpu_vk.PipelineLayout, words: [u32]) -> bgpu_vk.Pipeline
+priv fn descriptor(slot: u64) -> bgpu_vk.DescriptorType {
+    if slot == UNIFORM.to_u64() { bgpu_vk.DescriptorType.UNIFORM_BUFFER } else { bgpu_vk.DescriptorType.STORAGE_BUFFER }
+}
+
+priv fn pipeline_for(d: bgpu_vk.Device, layout: bgpu_vk.PipelineLayout, pass: Pass) -> bgpu_vk.Pipeline
     needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
     let shader = d.create_shader_module(bgpu_vk.ShaderModuleCreateInfo {
-        code_size: words.len() * 4, p_code: bgpu_vk.At.u32_slice(words),
+        code_size: pass.words.len() * 4, p_code: bgpu_vk.At.u32_slice(pass.words),
     })?
     defer d.destroy_shader_module(shader)
     let request = bgpu_vk.ComputePipelineCreateInfo {
         layout, stage: bgpu_vk.PipelineShaderStageCreateInfo {
             stage: bgpu_vk.ShaderStageFlags.COMPUTE, module: shader,
-            p_name: kernel_name(),
+            p_name: pass.entry,
         },
     }
     let pipelines = [bgpu_vk.Pipeline {}]
@@ -21,9 +27,8 @@ priv fn pipeline_for(d: bgpu_vk.Device, layout: bgpu_vk.PipelineLayout, words: [
     pipelines[0]
 }
 
-priv fn dispatch(d: bgpu_vk.Device, family: u32, layout: bgpu_vk.PipelineLayout,
-                 pipeline: bgpu_vk.Pipeline, sets: [bgpu_vk.DescriptorSet], groups: u32)
-    needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+priv fn dispatch(d: bgpu_vk.Device, family: u32, buffer: bgpu_vk.Buffer, passes: [Pass], count: u64, groups: u32)
+    needs { bgpu_vk.Driver, std.sys.Stdio } fails { bgpu_vk.Error, Unavailable } {
     let pool = d.create_command_pool(bgpu_vk.CommandPoolCreateInfo { queue_family_index: family })?
     defer d.destroy_command_pool(pool)
     let list = [bgpu_vk.CommandBuffer {}]
@@ -31,12 +36,12 @@ priv fn dispatch(d: bgpu_vk.Device, family: u32, layout: bgpu_vk.PipelineLayout,
         command_pool: pool, command_buffer_count: 1,
     }, mut list)?
     let cmd = list[0]
-    d.begin_command_buffer(cmd, bgpu_vk.CommandBufferBeginInfo {
-        flags: bgpu_vk.CommandBufferUsageFlags.ONE_TIME_SUBMIT,
-    })?
-    d.cmd_bind_pipeline(cmd, bgpu_vk.PipelineBindPoint.COMPUTE, pipeline)
-    d.cmd_bind_descriptor_sets(cmd, bgpu_vk.PipelineBindPoint.COMPUTE, layout, 0, sets, [])
-    d.cmd_dispatch(cmd, groups, 1, 1)
+    d.begin_command_buffer(cmd, bgpu_vk.CommandBufferBeginInfo {})?
+    record_pass(d, family, buffer, passes, count, groups, cmd, 0)?
+}
+
+priv fn replay(d: bgpu_vk.Device, family: u32, cmd: bgpu_vk.CommandBuffer)
+    needs { bgpu_vk.Driver, std.sys.Stdio } fails { bgpu_vk.Error, Unavailable } {
     let host = bgpu_vk.MemoryBarrier {
         src_access_mask: bgpu_vk.AccessFlags.SHADER_WRITE, dst_access_mask: bgpu_vk.AccessFlags.HOST_READ,
     }
@@ -45,18 +50,34 @@ priv fn dispatch(d: bgpu_vk.Device, family: u32, layout: bgpu_vk.PipelineLayout,
     d.end_command_buffer(cmd)?
     let fence = d.create_fence(bgpu_vk.FenceCreateInfo {})?
     defer d.destroy_fence(fence)
+    let list = [cmd]
     let submit = bgpu_vk.SubmitInfo {}
     submit.set_command_buffers(list)
-    d.queue_submit(d.get_device_queue(family, 0), [submit], fence)?
-    let _ = d.wait_for_fences([fence], 1, std.u64.MAX)?
+    let queue = d.get_device_queue(family, 0)
+    let submits = [submit]
+    let fences = [fence]
+    let completed = 0u32
+    for step in 0..REPLAYS {
+        if step > 0 { d.reset_fences(fences)? }
+        d.queue_submit(queue, submits, fence)?
+        let status = d.wait_for_fences(fences, 1, std.u64.MAX)?
+        if status.raw != 0 { fail Unavailable { why: "compute fence timeout" } }
+        completed += 1
+    }
+    bgpu_vk.keep(list)
+    std.sys.Stdio.eprintln("REPLAYS|$completed")
 }
 
-priv fn bind_and_run(d: bgpu_vk.Device, family: u32, buffer: bgpu_vk.Buffer, words: [u32], count: u64, groups: u32)
-    needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+// Each frame owns one pipeline and descriptor pool until replay finishes.
+// This also unwinds earlier resources if setup of a later pass fails.
+priv fn record_pass(d: bgpu_vk.Device, family: u32, buffer: bgpu_vk.Buffer, passes: [Pass],
+                    count: u64, groups: u32, cmd: bgpu_vk.CommandBuffer, step: u64)
+    needs { bgpu_vk.Driver, std.sys.Stdio } fails { bgpu_vk.Error, Unavailable } {
+    let pass = passes[step]
     let bindings: Vec<bgpu_vk.DescriptorSetLayoutBinding> = []
-    for slot in 0..OFFSETS.len() {
+    for slot in 0..pass.slots.len() {
         bindings.push(bgpu_vk.DescriptorSetLayoutBinding {
-            binding: slot.to_u32(), descriptor_type: descriptor(slot.to_u32()),
+            binding: slot.to_u32(), descriptor_type: descriptor(pass.slots[slot]),
             descriptor_count: 1, stage_flags: bgpu_vk.ShaderStageFlags.COMPUTE,
         })
     }
@@ -70,11 +91,11 @@ priv fn bind_and_run(d: bgpu_vk.Device, family: u32, buffer: bgpu_vk.Buffer, wor
     layout_info.set_set_layouts(layouts)
     let layout = d.create_pipeline_layout(layout_info)?
     defer d.destroy_pipeline_layout(layout)
-    let pipeline = pipeline_for(d, layout, words)?
+    let pipeline = pipeline_for(d, layout, pass)?
     defer d.destroy_pipeline(pipeline)
     let sizes = [
-        bgpu_vk.DescriptorPoolSize { ty: descriptor(0), descriptor_count: UNIFORM },
-        bgpu_vk.DescriptorPoolSize { ty: descriptor(UNIFORM), descriptor_count: 1 },
+        bgpu_vk.DescriptorPoolSize { ty: descriptor(0), descriptor_count: pass.slots.len().to_u32() - 1 },
+        bgpu_vk.DescriptorPoolSize { ty: descriptor(UNIFORM.to_u64()), descriptor_count: 1 },
     ]
     let pool_info = bgpu_vk.DescriptorPoolCreateInfo { max_sets: 1 }
     pool_info.set_pool_sizes(sizes)
@@ -84,22 +105,40 @@ priv fn bind_and_run(d: bgpu_vk.Device, family: u32, buffer: bgpu_vk.Buffer, wor
     alloc.set_set_layouts(layouts)
     let sets = [bgpu_vk.DescriptorSet {}]
     d.allocate_descriptor_sets(alloc, mut sets)?
-    for i in 0..OFFSETS.len() {
+    for binding in 0..pass.slots.len() {
+        let i = pass.slots[binding]
         let size = if i == UNIFORM.to_u64() { 16u64 } else { count * STRIDES[i] }
         let view_info = [bgpu_vk.DescriptorBufferInfo { buffer, offset: OFFSETS[i], range: size }]
         let write = bgpu_vk.WriteDescriptorSet {
-            dst_set: sets[0], dst_binding: i.to_u32(), descriptor_type: descriptor(i.to_u32()),
+            dst_set: sets[0], dst_binding: binding.to_u32(), descriptor_type: descriptor(i),
         }
         write.set_buffer_info(view_info)
         d.update_descriptor_sets([write], [])
+        for earlier in 0..step {
+            if passes[earlier].output != i { continue }
+            let dependency = bgpu_vk.BufferMemoryBarrier {
+                src_access_mask: bgpu_vk.AccessFlags.SHADER_WRITE, dst_access_mask: bgpu_vk.AccessFlags.SHADER_READ,
+                src_queue_family_index: bgpu_vk.QUEUE_FAMILY_IGNORED, dst_queue_family_index: bgpu_vk.QUEUE_FAMILY_IGNORED,
+                buffer, offset: OFFSETS[i], size,
+            }
+            d.cmd_pipeline_barrier(cmd, bgpu_vk.PipelineStageFlags.COMPUTE_SHADER,
+                bgpu_vk.PipelineStageFlags.COMPUTE_SHADER, bgpu_vk.DependencyFlags {}, [], [dependency], [])
+            std.sys.Stdio.eprintln("DEPENDENCY|$earlier|$step|$i|$size")
+        }
     }
-    dispatch(d, family, layout, pipeline, sets, groups)?
+    d.cmd_bind_pipeline(cmd, bgpu_vk.PipelineBindPoint.COMPUTE, pipeline)
+    d.cmd_bind_descriptor_sets(cmd, bgpu_vk.PipelineBindPoint.COMPUTE, layout, 0, sets, [])
+    d.cmd_dispatch(cmd, groups, 1, 1)
+    std.sys.Stdio.eprintln("DISPATCH|$step|$groups")
+    if step + 1 < passes.len() {
+        record_pass(d, family, buffer, passes, count, groups, cmd, step + 1)?
+    } else { replay(d, family, cmd)? }
 }
 
-// Four disjoint, aligned slices of one coherent allocation. Queue submission
+// Disjoint, aligned slices of one coherent allocation. Queue submission
 // publishes host writes. The compute-to-host barrier and fence precede readback.
 fn compute(d: bgpu_vk.Device, family: u32, props: bgpu_vk.PhysicalDeviceMemoryProperties,
-           words: [u32], upload: [u8], count: u64, groups: u32) -> Vec<u8> needs { bgpu_vk.Driver } fails { bgpu_vk.Error, Unavailable } {
+           passes: [Pass], upload: [u8], count: u64, groups: u32) -> Vec<u8> needs { bgpu_vk.Driver, std.sys.Stdio } fails { bgpu_vk.Error, Unavailable } {
     let usage = bgpu_vk.BufferUsageFlags.STORAGE_BUFFER.or(bgpu_vk.BufferUsageFlags.UNIFORM_BUFFER)
     let buffer = d.create_buffer(bgpu_vk.BufferCreateInfo { size: TOTAL_BYTES, usage })?
     defer d.destroy_buffer(buffer)
@@ -115,9 +154,10 @@ fn compute(d: bgpu_vk.Device, family: u32, props: bgpu_vk.PhysicalDeviceMemoryPr
         let mapped = d.map_memory(memory, 0, bgpu_vk.WHOLE_SIZE, bgpu_vk.MemoryMapFlags {})?
         defer d.unmap_memory(memory)
         mapped.upload_u8(upload)
-        if groups != 0 { bind_and_run(d, family, buffer, words, count, groups)? }
+        if groups != 0 { dispatch(d, family, buffer, passes, count, groups)? }
         let result = Vec.filled(TOTAL_BYTES, 0u8)
         mapped.download_u8(mut result)
+        std.sys.Stdio.eprintln("READBACK|$TOTAL_BYTES")
         return result
     }
     fail Unavailable { why: "coherent host-visible memory" }
