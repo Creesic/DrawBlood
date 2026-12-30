@@ -5,6 +5,59 @@ for Vulkan 1.2. The Windows suite runs the same source on the CPU and
 RTX 4090. Metal source generation is covered by the separate hand-built
 Phase 0 test. Neither path uses WGSL.
 
+## Phase 5 · Replay Buddy on Vulkan
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase5.ps1 -Benchmark -Preview
+~~~
+
+This is a standalone replay of Buddy's original avatar. The desktop app
+and its production renderer are unchanged. The experiment needs a local
+Buddy motion-contact capture. Use `-Capture <directory>` to select one or
+let the launcher find the latest soft capture on G:. The four required
+files are `nodes.bin`, `cells.bin`, `links.bin` and `sit_and_stand.pose`.
+Assets and recordings stay outside the repository. The script requires
+NumPy in addition to the Phase 2 toolchain.
+
+The [solver](kernels/buddy) runs at 60 Hz with one iteration per step.
+The host reconstructs the animated targets from Buddy's captured skin
+matrices. It supplies the acceleration and the ledge height relative to
+each target. One central point per patch is pinned. A fixed radial
+softness map sets how strongly motion drives the surrounding tissue.
+
+1. Predict offsets with inertia, gravity, damping and a restoring force.
+2. Smooth the offsets along the 29,672 directed links of the tetrahedral
+   mesh. Pad each row to 14 neighbors with the point itself.
+3. Project the pelvis onto the stage ledge where its target overlaps the seat.
+4. Recover velocity from the corrected and previous offsets.
+
+The four dispatches use separate source and destination slices. The last
+pass writes next frame's state. No solver state is read back between
+passes. The 600-step audit captures every completed step, holding the last
+pose after the motion ends. It compares all eight floats per point against
+the same kernels compiled for the CPU with tolerance
+`1e-6 + 1e-5 * abs(cpu)`. It checks all 9,600 signed tetrahedral volumes,
+pin drift, penetration of the modeled seat, rebound and settling. The
+reference is this four-pass model. It omits Buddy's full volume projection,
+joint feedback, self-contact and garment passes. A close CPU match alone
+does not establish production quality.
+
+* `-Benchmark` runs an independent timing pass with 100 warmups and 1,000
+  measured steps. Vulkan timestamps measure GPU work. Host timings cover
+  the drive upload, submission and wait, excluding preparation, query
+  collection and drawing. Only the final state is read back. A handwritten
+  GLSL control compiled by glslangValidator uses the same host and data.
+  The 3,000-point run uses the avatar. The other sizes repeat or truncate
+  patches from the same capture and cycle 64 drive samples.
+* `-Preview` uses Rust, FFmpeg, Buddy's sibling checkout and the original
+  mesh and texture files in the capture. It renders the saved GPU offsets
+  offline on the CPU. The left panel shows linear skinning with tissue
+  offsets. The right panel colors the points by displacement up to 20 mm.
+
+The launcher prints the path to the local report and optional video.
+The report records the work directory with the shader bundles, frame
+history, raw timing samples and validation logs.
+
 ## Phase 4 · Chain two dispatches
 
 ~~~powershell

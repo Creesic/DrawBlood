@@ -1,8 +1,12 @@
 namespace blood.gpu
 
-priv fn float_signature(p: Program, k: Kernel, func: blood.DefFn) fails { Problem } {
+priv enum Extra { None, Drive, Links }
+
+priv fn float_signature(p: Program, k: Kernel, func: blood.DefFn) -> Extra fails { Problem } {
     let particle = p.particle.is_some()
-    let n = if particle { 5u64 } else { 4u64 }
+    let aux = if particle && func.params.len() == 6 { 1u64 } else { 0u64 }
+    let extra = Extra.None
+    let n = if particle { 5u64 + aux } else { 4u64 }
     if func.params.len() != n || !(k.def.types[func.ret.id] is .Unit) {
         fail problem(k, func.body, "expected (id, input, mut output, count[, dt])")
     }
@@ -20,41 +24,52 @@ priv fn float_signature(p: Program, k: Kernel, func: blood.DefFn) fails { Proble
     for j in 0..n {
         let param = func.params[j]
         let ty = match param.binder {
-            .Mut { ty } if j == 2 => ty
-            .View { ty } if j != 2 => ty
+            .Mut { ty } if j == 2 + aux => ty
+            .View { ty } if j != 2 + aux => ty
             _ => fail problem(k, func.body, "only the output slice must be mutable")
         }
         if param.default.is_some() { fail problem(k, func.body, "no default entry parameters") }
         let t = k.def.types[ty.id]
-        if (j == 0 || j == 3) && t is .Scalar { kind: .U32 } { continue }
-        if j == 4 && t is .Scalar { kind: .F32 } { continue }
-        if (j == 1 || j == 2) && t is .Slice { elem } {
+        if (j == 0 || j == 3 + aux) && t is .Scalar { kind: .U32 } { continue }
+        if j == 4 + aux && t is .Scalar { kind: .F32 } { continue }
+        if j >= 1 && j <= 2 + aux && t is .Slice { elem } {
             let base = k.def.types[elem.id]
+            if aux == 1 && j == 2 {
+                extra = match base {
+                    .Simd { lane: .F32, width: 4 } => .Drive
+                    .Scalar { kind: .U32 } => .Links
+                    _ => fail problem(k, func.body, "expected a vec4 drive or u32 neighbor list")
+                }
+                continue
+            }
             if particle && base is .Named { def, .. } && target(k, def, func.body)? == 3 { continue }
             if !particle && j == 1 && base is .Simd { lane: .F32, width: 4 } { continue }
             if !particle && j == 2 && base is .Scalar { kind: .F32 } { continue }
         }
         fail problem(k, func.body, "unexpected GPU parameter type")
     }
+    extra
 }
 
 priv fn lower_float(p: Program) -> bnaga.Module fails { Problem } {
     let last = p.items.len() - 1
     let k = p.items[last]
     let .Fn { func } = k.def.kind else { fail Problem { at: 0, why: "expected function" } }
-    float_signature(p, k, func)?
+    let extra = float_signature(p, k, func)?
+    let output_slot = if extra is .None { 2u32 } else { 3u32 }
     let branch = single(k, func.body)?
     let .If { cond, then_branch, else_branch } = k.def.exprs[branch.id] else {
         fail problem(k, branch, "missing invocation guard")
     }
     if !(k.def.exprs[else_branch.id] is .Lit { lit: .Unit }) { fail problem(k, else_branch, "unexpected else branch") }
     let .Binary { op: .Lt, lhs, rhs } = k.def.exprs[cond.id] else { fail problem(k, cond, "expected id < count") }
-    if !(k.def.exprs[lhs.id] is .Param { index: 0 }) || !(k.def.exprs[rhs.id] is .Param { index: 3 }) {
+    if !(k.def.exprs[lhs.id] is .Param { index: 0 })
+        || !(k.def.exprs[rhs.id] is .Param { index: n } && n == output_slot + 1) {
         fail problem(k, cond, "expected id < count")
     }
     let store = single(k, then_branch)?
     let .Assign { place, value } = k.def.exprs[store.id] else { fail problem(k, store, "expected output assignment") }
-    if indexed(k, place)? != 2 { fail problem(k, place, "expected output slice") }
+    if indexed(k, place)? != output_slot { fail problem(k, place, "expected output slice") }
 
     let m = bnaga.Module {}
     let f = bnaga.Function {}
@@ -80,6 +95,14 @@ priv fn lower_float(p: Program) -> bnaga.Module fails { Problem } {
         m.types.insert(.None, .Array { base: real, size: .Dynamic, stride: 4 }, s)
     }
     let input = resource(mut m, mut f, "input_data", src_ty, .Storage { access: bnaga.ACCESS_LOAD })
+    let aux = if extra is .None { input } else {
+        let word = m.types.insert(.None, .Scalar(bnaga.U32), s)
+        let ty = m.types.insert(.None, .Array {
+            base: if extra is .Links { word } else { vec4 }, size: .Dynamic,
+            stride: if extra is .Links { 4 } else { 16 },
+        }, s)
+        resource(mut m, mut f, "aux", ty, .Storage { access: bnaga.ACCESS_LOAD })
+    }
     let output = resource(mut m, mut f, "output_data", dst_ty, .Storage { access: bnaga.ACCESS_LOAD | bnaga.ACCESS_STORE })
     let uniform = resource(mut m, mut f, "params", params, .Uniform)
     let zero = f.exprs.push(.Literal(.F32(0.0f32)), s)
@@ -94,6 +117,10 @@ priv fn lower_float(p: Program) -> bnaga.Module fails { Problem } {
             }
         }
     }
+    let lanes: Vec<bnaga.ExprId> = []
+    if extra is .Links {
+        for lane in 0..15u32 { lanes.push(f.exprs.push(.Literal(.U32(lane)), s)) }
+    }
     let index = f.exprs.push(.AccessIndex { base: gid, index: 0 }, span(k, lhs))
     let field = f.exprs.push(.AccessIndex { base: uniform, index: 0 }, span(k, rhs))
     let count = f.exprs.push(.Load { pointer: field }, span(k, rhs))
@@ -103,7 +130,7 @@ priv fn lower_float(p: Program) -> bnaga.Module fails { Problem } {
         let ptr = f.exprs.push(.AccessIndex { base: uniform, index: 1 }, s)
         f.exprs.push(.Load { pointer: ptr }, s)
     } else { zero }
-    let inputs = FloatInputs { index, input, dt, zero, vec4, record, literals }
+    let inputs = FloatInputs { index, input, dt, zero, vec4, record, literals, aux, extra, count, lanes }
     let result = expression(p, inputs, Frame { item: last }, value, mut f)?
     let accept = block(mut f.body, [
         .Emit { start: dst.ix, end: f.exprs.items.len().to_u32() },

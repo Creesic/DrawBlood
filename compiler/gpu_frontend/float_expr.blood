@@ -4,6 +4,28 @@ priv struct FloatInputs {
     index: bnaga.ExprId, input: bnaga.ExprId, dt: bnaga.ExprId, zero: bnaga.ExprId
     vec4: bnaga.TypeId, record: bnaga.TypeId
     literals: Map<u32, bnaga.ExprId>
+    aux: bnaga.ExprId, extra: Extra, count: bnaga.ExprId, lanes: Vec<bnaga.ExprId>
+}
+
+// The host guarantees 14 words per invocation. Only a constant lane in
+// that row may supply the index. The count guard makes the remainder total.
+priv fn neighbor(k: Kernel, e: std.meta.Expr, x: FloatInputs, mut f: bnaga.Function) -> bnaga.ExprId fails { Problem } {
+    if x.extra is .Links && k.def.exprs[e.id] is .Binary { op: .Rem, lhs, rhs }
+        && k.def.exprs[rhs.id] is .Param { index: 4 }
+        && k.def.exprs[lhs.id] is .Index { base, index }
+        && k.def.exprs[base.id] is .Param { index: 2 }
+        && k.def.exprs[index.id] is .Binary { op: .Add, lhs: row, rhs: lane }
+        && k.def.exprs[row.id] is .Binary { op: .Mul, lhs: i, rhs: stride }
+        && k.def.exprs[i.id] is .Param { index: 0 }
+        && k.def.exprs[stride.id] is .Lit { lit: .U32 { value: 14 } }
+        && k.def.exprs[lane.id] is .Lit { lit: .U32 { value: n } } && n < 14 {
+        let start = f.exprs.push(.Binary { op: .Multiply, left: x.index, right: x.lanes[14] }, span(k, row))
+        let at = f.exprs.push(.Binary { op: .Add, left: start, right: x.lanes[n.to_u64()] }, span(k, index))
+        let pointer = f.exprs.push(.Access { base: x.aux, index: at }, span(k, lhs))
+        let id = f.exprs.push(.Load { pointer }, span(k, lhs))
+        return f.exprs.push(.Binary { op: .Modulo, left: id, right: x.count }, span(k, e))
+    }
+    fail problem(k, e, "index must be a guarded ID or bounded neighbor")
 }
 
 priv struct Frame {
@@ -28,7 +50,8 @@ priv fn expression(p: Program, inputs: FloatInputs, frame: Frame, e: std.meta.Ex
         .Block { .. } => expression(p, inputs, frame, single(k, e)?, mut f)?
         .Param { index } => {
             if frame.item + 1 == p.items.len() {
-                if index != 4 { fail problem(k, e, "expected dt or an indexed input") }
+                let dt_slot = if inputs.extra is .None { 4u32 } else { 5u32 }
+                if index != dt_slot || !p.particle.is_some() { fail problem(k, e, "expected dt or an indexed input") }
                 return inputs.dt
             }
             frame.args[index.to_u64()]
@@ -43,11 +66,17 @@ priv fn expression(p: Program, inputs: FloatInputs, frame: Frame, e: std.meta.Ex
             inner.locals.insert(name.clone(), id)
             expression(p, inputs, inner, body, mut f)?
         }
-        .Index { .. } => {
-            if frame.item + 1 != p.items.len() || indexed(k, e)? != 1 {
+        .Index { base, index } => {
+            if frame.item + 1 != p.items.len() { fail problem(k, e, "no helper loads") }
+            let .Param { index: slot } = k.def.exprs[base.id] else { fail problem(k, e, "expected input slice") }
+            if slot != 1 && !(slot == 2 && inputs.extra is .Drive) {
                 fail problem(k, e, "only guarded input loads are allowed")
             }
-            let pointer = f.exprs.push(.Access { base: inputs.input, index: inputs.index }, s)
+            let at = if k.def.exprs[index.id] is .Param { index: 0 } { inputs.index }
+                else if inputs.extra is .Links { neighbor(k, index, inputs, mut f)? }
+                else { fail problem(k, e, "index must be the guarded invocation ID") }
+            let src = if slot == 1 { inputs.input } else { inputs.aux }
+            let pointer = f.exprs.push(.Access { base: src, index: at }, s)
             f.exprs.push(.Load { pointer }, s)
         }
         .Lit { lit: .F32 { bits } } => {

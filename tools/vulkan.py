@@ -110,7 +110,7 @@ def pass_table(layout, passes):
     require(len(resources) == len(layout["bindings"]) and passes, "duplicate resources or empty chain")
     initialized = {b["name"] for b in layout["bindings"] if b["access"] != "write"}
     rows = []
-    for stage in passes:
+    for step, stage in enumerate(passes):
         entry = stage["entry"]
         require(re.fullmatch(r"[a-z][a-z0-9_]*", entry), "invalid entry")
         slots = []
@@ -126,7 +126,8 @@ def pass_table(layout, passes):
             if slot == len(resources) - 1:
                 require(access == "uniform", "expected params")
             elif access == "write":
-                require(name not in initialized, "resource already initialized")
+                feedback = layout.get("feedback") == name and step == len(passes) - 1
+                require(name not in initialized or feedback, "resource already initialized")
                 writes.append(name)
             else:
                 require(access == "read" and name in initialized, "read before write")
@@ -142,7 +143,12 @@ def build_host(base, layout, offsets, length, passes=None, replays=1):
     strides = layout.get("strides", [4, 4, 4])
     require(len(offsets) == len(strides) + 1 == len(layout["bindings"]) and 1 <= replays <= 10000,
             "invalid binding or replay count")
-    require(strides == [b["stride"] for b in layout["bindings"][:-1]], "host stride mismatch")
+    require(strides == [b["stride"] * b.get("elements", 1) for b in layout["bindings"][:-1]], "host stride mismatch")
+    motion = layout.get("feedback") is not None
+    if motion:
+        require([s["entry"] for s in passes] == ["buddy_predict", "buddy_gather", "buddy_seat", "buddy_velocity"]
+                and layout["feedback"] == "state" and offsets[0] == 0 and strides == [32, 16, 56, 32, 32, 32]
+                and layout["capacity"] <= 65536 and not layout["dynamic"], "invalid Buddy bindings")
     table = pass_table(layout, [layout] if passes is None else passes)
     sizes = [layout["capacity"] * stride for stride in strides] + [16]
     for offset, size, end in zip(offsets, sizes, offsets[1:] + [length]):
@@ -151,6 +157,7 @@ def build_host(base, layout, offsets, length, passes=None, replays=1):
         f"namespace drawblood_vk\nconst OFFSETS: [u64; {len(offsets)}] = {offsets}\n"
         f"const STRIDES: [u64; {len(strides)}] = {strides}\nconst UNIFORM: u32 = {len(strides)}\n"
         f"const REPLAYS: u32 = {replays}\n"
+        f"const MOTION: bool = {str(motion).lower()}\n"
         "fn load_passes() -> Vec<Pass> needs { std.sys.Fs } fails { Unavailable, std.sys.IoError } {\n"
         f"    [{table}]\n}}\n"
         f"const TOTAL_BYTES: u64 = {length}\nconst CAPACITY: u64 = {layout['capacity']}\n"

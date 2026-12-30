@@ -1,0 +1,13 @@
+fn recover(s: Particle, dt: f32) -> Particle {
+    let prev = s.velocity_softness
+    let v = (s.position_inv_mass - prev) / std.simd.f32x4.splat(dt)
+    Particle {
+        position_inv_mass: s.position_inv_mass,
+        velocity_softness: xyz_w(v, std.simd.f32x4.lane(prev, 3u64)),
+    }
+}
+
+/// @gpu(compute, workgroup: 64)
+pub fn buddy_velocity(i: u32, src: [Particle], mut dst: [Particle], count: u32, dt: f32) {
+    if i < count { dst[i] = recover(src[i], dt) }
+}

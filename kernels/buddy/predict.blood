@@ -1,0 +1,19 @@
+fn advance(s: Particle, drive: simd<f32, 4>, dt: f32) -> Particle {
+    let p = s.position_inv_mass
+    let v = s.velocity_softness
+    let w = std.simd.f32x4.lane(p, 3u64)
+    let soft = std.simd.f32x4.lane(v, 3u64)
+    let damped = v * std.simd.f32x4.splat(0.64f32)
+    let force = drive * std.simd.f32x4.splat(soft) - p * std.simd.f32x4.splat(920.0f32)
+    let step = std.simd.f32x4.splat(dt)
+    let q = p + (damped + force * step) * step
+    Particle {
+        position_inv_mass: if w > 0.0f32 { xyz_w(q, w) } else { p },
+        velocity_softness: xyz_w(p, soft),
+    }
+}
+
+/// @gpu(compute, workgroup: 64)
+pub fn buddy_predict(i: u32, state: [Particle], drive: [simd<f32, 4>], mut predicted: [Particle], count: u32, dt: f32) {
+    if i < count { predicted[i] = advance(state[i], drive[i], dt) }
+}

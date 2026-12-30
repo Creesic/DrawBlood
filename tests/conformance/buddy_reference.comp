@@ -1,0 +1,39 @@
+#version 450
+// Independent performance control only. Compile one variant per dispatch.
+layout(local_size_x=64) in;
+struct Particle { vec4 p; vec4 v; };
+layout(std430, binding=0) readonly buffer Src { Particle src[]; };
+#ifdef VELOCITY
+layout(std430, binding=1) writeonly buffer Dst { Particle dst[]; };
+layout(std140, binding=2) uniform Params { uint count; float dt; };
+#else
+#ifdef GATHER
+layout(std430, binding=1) readonly buffer Links { uint links[]; };
+#else
+layout(std430, binding=1) readonly buffer Drive { vec4 drive[]; };
+#endif
+layout(std430, binding=2) writeonly buffer Dst { Particle dst[]; };
+layout(std140, binding=3) uniform Params { uint count; float dt; };
+#endif
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+    vec4 p = src[i].p, v = src[i].v;
+#ifdef PREDICT
+    precise vec3 force = drive[i].xyz * v.w - p.xyz * 920.;
+    precise vec3 q = p.xyz + (v.xyz * .64 + force * dt) * dt;
+    dst[i] = Particle(p.w > 0. ? vec4(q,p.w) : p, vec4(p.xyz,v.w));
+#elif defined(GATHER)
+    precise vec3 total = src[links[i*14] % count].p.xyz;
+    for (uint k=1; k<14; ++k) total += src[links[i*14+k] % count].p.xyz;
+    precise vec3 q = p.xyz + (total - p.xyz * 14.) * .035;
+    dst[i] = Particle(p.w > 0. ? vec4(q,p.w) : p,v);
+#elif defined(SEAT)
+    if (p.w > 0.) p.y = max(p.y, drive[i].w);
+    dst[i] = Particle(p, v);
+#elif defined(VELOCITY)
+    precise vec3 u = (p.xyz - v.xyz) / dt;
+    dst[i] = Particle(p, vec4(u, v.w));
+#endif
+}

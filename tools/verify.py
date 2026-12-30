@@ -90,8 +90,12 @@ def check_spv(layout, reflection, asm, opcode="OpIAdd"):
     elif layout.get("math") == "strict-f32":
         arithmetic = re.findall(r"(%\d+) = (OpF(?:Add|Sub|Mul|Div)) (%\d+)", body)
         precise = set(re.findall(r"OpDecorate (%\d+) NoContraction", asm))
-        require(arithmetic and all(result in precise for result, _, _ in arithmetic)
+        require((arithmetic or layout["entry"] == "buddy_seat" and "OpFOrdLessThan" in body)
+                and all(result in precise for result, _, _ in arithmetic)
                 and "Fma" not in asm and "FPFastMathMode" not in asm, "strict f32 arithmetic")
+        if layout["entry"] == "buddy_gather":
+            require(asm.count("OpUMod") == 1 and body.count("OpFunctionCall") == 14
+                    and loads >= 29, "expected 14 guarded neighbor reads")
         if opcode and layout["entry"] == "predict":
             float_id, = re.findall(r"(%\d+) = OpTypeFloat 32", asm)
             vec_id, = re.findall(rf"(%\d+) = OpTypeVector {float_id} 4", asm)

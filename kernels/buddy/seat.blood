@@ -1,0 +1,17 @@
+fn project(s: Particle, drive: simd<f32, 4>) -> Particle {
+    let p = s.position_inv_mass
+    let y = std.simd.f32x4.lane(p, 1u64)
+    let floor = std.simd.f32x4.lane(drive, 3u64)
+    let w = std.simd.f32x4.lane(p, 3u64)
+    let height = if y < floor { floor } else { y }
+    let q = std.simd.f32x4.from_array([std.simd.f32x4.lane(p, 0u64), height, std.simd.f32x4.lane(p, 2u64), w])
+    Particle {
+        position_inv_mass: if w > 0.0f32 { q } else { p },
+        velocity_softness: s.velocity_softness,
+    }
+}
+
+/// @gpu(compute, workgroup: 64)
+pub fn buddy_seat(i: u32, src: [Particle], drive: [simd<f32, 4>], mut dst: [Particle], count: u32, dt: f32) {
+    if i < count { dst[i] = project(src[i], drive[i]) }
+}
