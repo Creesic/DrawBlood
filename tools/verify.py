@@ -62,8 +62,23 @@ def check_graphics(layout, reflection, asm):
         require("OriginUpperLeft" in asm, "fragment origin")
     bindings = [(a["set"], a["binding"], a["type"]) for key in ("separate_images", "separate_samplers")
                 for a in reflection.get(key, [])]
+    storage = reflection.get("ssbos", [])
+    if layout.get("tissue"):
+        block, = storage
+        member, = reflection["types"][block["type"]]["members"]
+        # bnaga emits one checked modulo helper shared by all four reads.
+        limit, = re.findall(r"(%\d+) = OpConstant %\d+ 6000\b", asm)
+        bounded = re.findall(rf"(%\d+) = OpFunctionCall %\d+ %\d+ %\d+ {limit}\b", asm)
+        require(stage == "vertex" and block["readonly"] and block["block_size"] == 96000
+                and (block["set"], block["binding"]) == (1, 0) and member["type"] == "vec4"
+                and member["array"] == [6000] and member["array_stride"] == 16
+                and asm.count("OpUMod") == 1 and len(bounded) == 4
+                and all(re.search(rf"OpAccessChain %\d+ %\d+ {idx}\b", asm) for idx in bounded),
+                "invalid vertex tissue buffer")
+    else:
+        require(not storage, "unexpected graphics storage")
     require(bindings == [(0, i, ty) for i, ty in enumerate(layout["resources"])]
-            and asm.count(" DescriptorSet ") == len(bindings), "texture or sampler mismatch")
+            and asm.count(" DescriptorSet ") == len(bindings) + len(storage), "texture or sampler mismatch")
     if bindings:
         require(stage == "fragment" and asm.count("OpDPdx") == asm.count("OpDPdy") == 1
                 and asm.count("OpImageSampleExplicitLod") == 1 and " Grad " in asm,

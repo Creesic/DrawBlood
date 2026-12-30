@@ -1,0 +1,9 @@
+/// @gpu(fragment)
+pub fn buddy_surface(attr: simd<f32, 4>) -> simd<f32, 4> {
+    let texel = sample_grad(attr, ddx(attr), ddy(attr))
+    let light = std.simd.f32x4.lane(attr, 2u64)
+    let rim = std.simd.f32x4.lane(attr, 3u64)
+    let tint = std.simd.f32x4.from_array([light, light, light, 1.0f32])
+    let edge = std.simd.f32x4.from_array([rim * 0.55f32, rim * 0.8f32, rim, 0.0f32])
+    texel * tint + edge
+}

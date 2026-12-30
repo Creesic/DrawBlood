@@ -8,13 +8,21 @@ priv fn vertex_field(k: Kernel, e: std.meta.Expr, name: str) -> u32 fails { Prob
 
 priv fn graphics_signature(p: Program, k: Kernel, func: blood.DefFn) fails { Problem } {
     let vertex = p.stage is .Vertex
-    if func.params.len() != (if vertex { 2u64 } else { 1u64 }) {
+    let deform = vertex && func.params.len() == 11
+    if !deform && func.params.len() != (if vertex { 2u64 } else { 1u64 }) {
         fail problem(k, func.body, "graphics input count")
     }
-    for param in func.params {
-        if param.binder is .View { ty } && k.def.types[ty.id] is .Simd { lane: .F32, width: 4 }
-            && !param.default.is_some() { continue }
-        fail problem(k, func.body, "graphics inputs require float4")
+    for i in 0..func.params.len() {
+        let param = func.params[i]
+        if param.binder is .View { ty } && !param.default.is_some() {
+            let t = k.def.types[ty.id]
+            if deform && i >= 3 && i < 7 {
+                if t is .Scalar { kind: .U32 } { continue }
+            } else if deform && i == 10 {
+                if t is .Slice { elem } && k.def.types[elem.id] is .Simd { lane: .F32, width: 4 } { continue }
+            } else if t is .Simd { lane: .F32, width: 4 } { continue }
+        }
+        fail problem(k, func.body, "invalid graphics attribute or storage type")
     }
     let result = k.def.types[func.ret.id]
     if !vertex {
@@ -81,14 +89,27 @@ priv fn lower_graphics(p: Program) -> bnaga.Module fails { Problem } {
     } else { vec4 }
     f.result = .Some(bnaga.FunctionResult { ty: record, binding: if vertex { .None } else { location(0, false) } })
     let frame = Frame { item: last }
-    for i in 0..func.params.len() {
-        f.arguments.push(bnaga.FunctionArgument { name: .None, ty: vec4, binding: location(i.to_u32(), !vertex) })
+    let deform = vertex && func.params.len() == 11
+    let count = if deform { 10u64 } else { func.params.len() }
+    for i in 0..count {
+        let ty = if i >= 3 && i < 7 { m.types.insert(.None, .Scalar(bnaga.U32), s) } else { vec4 }
+        f.arguments.push(bnaga.FunctionArgument { name: .None, ty, binding: location(i.to_u32(), !vertex) })
         frame.args.push(f.exprs.push(.FunctionArgument(i.to_u32()), s))
     }
     let zero = f.exprs.push(.Literal(.F32(0.0f32)), s)
     let inputs = FloatInputs {
         zero, vec4, record, literals: float_literals(p, zero, mut f), input: zero, aux: zero,
         dt: zero, index: zero, count: zero, lanes: [], extra: .None,
+    }
+    if deform {
+        // Two float4s per particle. Keep texture resources in set 0.
+        let ty = m.types.insert(.None, .Array { base: vec4, size: .Constant(6000), stride: 16 }, s)
+        m.globals.push(bnaga.GlobalVariable {
+            name: .Some("tissue"), ty, space: .Storage { access: bnaga.ACCESS_LOAD }, memory: 0,
+            binding: .Some(bnaga.ResourceBinding { group: 1, binding: 0 }), init: .None,
+        })
+        inputs.input = f.exprs.push(.GlobalVariable(bnaga.GlobalId { ix: 0 }), s)
+        inputs.count = f.exprs.push(.Literal(.U32(6000)), s)
     }
     if p.sampled {
         let image = m.types.insert(.None, .Image {
@@ -118,7 +139,8 @@ pub fn compile_graphics(stage: bnaga.ShaderStage) -> u8 needs { std.sys.Fs, std.
     try {
         let p = load_program(false, stage)?
         let m = lower_graphics(p)?
-        let uses: Vec<u8> = if p.sampled { [bnaga.USE_READ, bnaga.USE_READ] } else { [] }
+        let uses: Vec<u8> = if p.sampled { [bnaga.USE_READ, bnaga.USE_READ] }
+            else if stage is .Vertex && m.globals.len() == 1 { [bnaga.USE_READ] } else { [] }
         validate_and_emit(m, uses)
     } catch { e => refuse("kernel.blood byte ${e.at}: ${e.why}") }
 }

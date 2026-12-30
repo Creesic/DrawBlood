@@ -5,6 +5,41 @@ functions into SPIR-V 1.5 for Vulkan 1.2. The Windows suite checks RTX 4090 resu
 references. Metal source generation is covered by the separate hand-built
 Phase 0 test. Neither path uses WGSL.
 
+## Phase 8 · Run Buddy in a live window
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase8.ps1
+~~~
+
+This standalone Windows viewer loops Buddy's recorded sit-and-stand pose
+at a target rate of 60 Hz. Drag to orbit, scroll to zoom, press **Space**
+to pause or resume, **R** to reset, and **Esc** to close.
+
+The [Win32 host](runtime/live) uses C++20 and a Vulkan swapchain.
+The CPU applies the recorded skeletal transforms and prepares camera
+and lighting data. Four Blood compute shaders simulate the 3,000-point
+tissue model. A compute-to-vertex barrier makes the resulting state
+available to the [Blood vertex shader](kernels/buddy/live_vertex.blood),
+which applies four weighted offsets per vertex and projects the mesh.
+The [Blood fragment shader](kernels/buddy/live_fragment.blood) samples
+the material textures and applies lighting. Interactive playback keeps
+simulation output on the GPU. The clip restarts from its first pose
+after a short hold. Buddy's installed desktop app stays unchanged.
+
+Use the Phase 5 toolchain plus clang++ targeting MSVC, the Windows SDK
+and the Vulkan SDK. The launcher uses the same local capture discovery
+as Phase 5. Supply `-Capture <directory>` to override it. Alongside the
+Phase 5 inputs, the viewer needs `vertices.bin`, `uv.bin`, `triangles.bin`,
+`textures.bin` and the 13 original `texture-*.rgba` files. Keep these
+assets local. The viewer reads them from the capture directory at launch.
+
+* `-BuildOnly` compiles all six shaders and the viewer without opening it.
+* `-Verify` opens a 510-frame test window with synchronization validation,
+  saves three swapchain snapshots, resizes the window and checks each
+  simulation step against native Blood. Leave the controls untouched
+  during verification. The printed player directory contains the logs,
+  snapshots and `results.json`.
+
 ## Phase 7 · Render textured geometry on Vulkan
 
 ~~~powershell

@@ -54,6 +54,7 @@ priv fn expression(p: Program, inputs: FloatInputs, frame: Frame, e: std.meta.Ex
                 if index != dt_slot || !p.particle.is_some() { fail problem(k, e, "expected dt or an indexed input") }
                 return inputs.dt
             }
+            if index.to_u64() >= frame.args.len() { fail problem(k, e, "expected indexed storage access") }
             frame.args[index.to_u64()]
         }
         .Local { name } => {
@@ -67,6 +68,16 @@ priv fn expression(p: Program, inputs: FloatInputs, frame: Frame, e: std.meta.Ex
             expression(p, inputs, inner, body, mut f)?
         }
         .Index { base, index } => {
+            if p.stage is .Vertex && frame.item + 1 == p.items.len() && arg_is(k, base, 10) {
+                if k.def.exprs[index.id] is .Binary { op: .Rem, lhs, rhs }
+                    && k.def.exprs[lhs.id] is .Param { index: n } && n >= 3 && n < 7
+                    && k.def.exprs[rhs.id] is .Lit { lit: .U32 { value: 6000 } } {
+                    let at = f.exprs.push(.Binary { op: .Modulo, left: frame.args[n.to_u64()], right: inputs.count }, s)
+                    let ptr = f.exprs.push(.Access { base: inputs.input, index: at }, s)
+                    return f.exprs.push(.Load { pointer: ptr }, s)
+                }
+                fail problem(k, index, "expected vertex index modulo 6000")
+            }
             if !(p.stage is .Compute) { fail problem(k, e, "unsupported graphics buffer load") }
             if frame.item + 1 != p.items.len() { fail problem(k, e, "no helper loads") }
             let .Param { index: slot } = k.def.exprs[base.id] else { fail problem(k, e, "expected input slice") }

@@ -1,0 +1,26 @@
+namespace kernels
+
+pub struct VertexOut {
+    clip: simd<f32, 4>
+    varying: simd<f32, 4>
+}
+
+fn project(p: simd<f32, 4>, row: simd<f32, 4>) -> f32 {
+    let q = p * row
+    std.simd.f32x4.lane(q, 0u64) + std.simd.f32x4.lane(q, 1u64) +
+        std.simd.f32x4.lane(q, 2u64) + std.simd.f32x4.lane(row, 3u64)
+}
+
+// Four even indices select the position vectors of the solver's Particle records.
+/// @gpu(vertex)
+pub fn buddy_mesh(p: simd<f32, 4>, uv_light: simd<f32, 4>, weights: simd<f32, 4>,
+                  a: u32, b: u32, c: u32, d: u32,
+                  x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>,
+                  tissue: [simd<f32, 4>]) -> VertexOut {
+    let q = p + tissue[a % 6000u32] * std.simd.f32x4.splat(std.simd.f32x4.lane(weights, 0u64))
+              + tissue[b % 6000u32] * std.simd.f32x4.splat(std.simd.f32x4.lane(weights, 1u64))
+              + tissue[c % 6000u32] * std.simd.f32x4.splat(std.simd.f32x4.lane(weights, 2u64))
+              + tissue[d % 6000u32] * std.simd.f32x4.splat(std.simd.f32x4.lane(weights, 3u64))
+    let pos = std.simd.f32x4.from_array([project(q, x), project(q, y), project(q, z), 1.0f32])
+    VertexOut { clip: if std.simd.f32x4.lane(p, 3u64) > 0.0f32 { pos } else { p + std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32]) }, varying: uv_light }
+}
