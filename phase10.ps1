@@ -3,7 +3,8 @@ param(
     [string]$Buddy = (Join-Path (Split-Path $PSScriptRoot) 'buddy'),
     [switch]$BuildOnly,
     [switch]$Verify,
-    [switch]$LaunchOnly
+    [switch]$LaunchOnly,
+    [switch]$Tissue
 )
 $ErrorActionPreference = 'Stop'
 if (($LaunchOnly -and ($Verify -or $BuildOnly)) -or ($Verify -and $BuildOnly)) {
@@ -26,6 +27,27 @@ if (!$LaunchOnly) {
 }
 . G:\xr\config\BuildPaths.ps1 -Checkout $Buddy -Variant phase10 | Out-Null
 Set-Location -LiteralPath $Buddy
+if ($Tissue) {
+    # Share the release dependencies with the same checkout's mesh build.
+    # Keep model files, shader staging, logs and settings separate.
+    $target = $env:CARGO_TARGET_DIR
+    . G:\xr\config\BuildPaths.ps1 -Checkout $Buddy -Variant phase11 | Out-Null
+    $env:CARGO_TARGET_DIR = $target
+    $env:DRAWBLOOD_ROOT = $PSScriptRoot
+    $env:BLOOD_CACHE_DIR = Join-Path $env:XR_WORK_DIR cache
+    $env:LOCALAPPDATA = Join-Path $env:XR_WORK_DIR local
+    $env:BUDDY_FLESH_FIELD = '1'
+    $env:BUDDY_DRAWBLOOD = $env:XR_OUT_DIR
+    $env:BUDDY_DRAWBLOOD_MIXED = $null
+    $env:BUDDY_DRAWBLOOD_STEPS = $null
+    $env:BUDDY_DRAWBLOOD_FACTOR = $null
+    $env:BUDDY_FIELD_CLUSTER = $null
+    $env:BUDDY_HYBRID_FOLD = $null
+    $env:BUDDY_LIVE_FOLD = $null
+} else {
+    $env:BUDDY_FLESH_FIELD = $null
+    $env:BUDDY_DRAWBLOOD = $null
+}
 $out = $env:XR_OUT_DIR
 if (!$LaunchOnly) {
     $env:CMAKE = 'C:\Users\Tera\bin\cmake-throttled.cmd'
@@ -38,6 +60,10 @@ if (!$LaunchOnly) {
     try {
         $process.ProcessorAffinity = [IntPtr][int64]0xFFF00000L
         $process.PriorityClass = 'BelowNormal'
+        if ($Tissue) {
+            scanopy run -- python -B .\tools\drawblood\build.py --integrator original
+            if ($LASTEXITCODE) { throw 'Blood tissue compilation or validation failed.' }
+        }
         scanopy run -- cargo build --release --locked -j 5 -p companion --features drawblood --bin companion
         if ($LASTEXITCODE) { throw 'Companion release build failed.' }
         if ($Verify) {
@@ -45,6 +71,16 @@ if (!$LaunchOnly) {
             $env:BUDDY_MESH_REPORT = $out
             scanopy run -- cargo test --release --locked -j 5 -p companion --features drawblood --lib render::drawblood::live_mesh_matches_buddy -- --ignored --exact --nocapture
             if ($LASTEXITCODE) { throw 'Buddy mesh comparison failed.' }
+            if ($Tissue) {
+                $report = Join-Path $out ('verify-' + [guid]::NewGuid().ToString('N'))
+                New-Item -ItemType Directory -Path $report | Out-Null
+                $env:BUDDY_MESH_REPORT = $report
+                scanopy run -- cargo test --release --locked -j 5 -p companion --features drawblood --lib flesh::tests::desktop_blood_tissue -- --ignored --exact --nocapture
+                if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$report\tissue.json")) {
+                    throw "Buddy tissue comparison failed or did not run. Check $report"
+                }
+                Write-Output "Tissue comparison: $report\tissue.json"
+            }
         }
     } finally {
         $process.ProcessorAffinity = $affinity
@@ -55,6 +91,12 @@ if (!$LaunchOnly) {
     Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR\release\companion.exe" -Destination $app
     foreach ($file in 'desktop.json','desktop_morph.spv','desktop_skin.spv') {
         Copy-Item -LiteralPath "$shaders\$file" -Destination "$app\shaders"
+    }
+    if ($Tissue) {
+        Copy-Item -LiteralPath "$out\field.json" -Destination "$app\shaders"
+        foreach ($stage in 'carry','start','strain','go','tell','blend','show','even','wake','predict','thick','damp') {
+            Copy-Item -LiteralPath "$out\$stage.spv" -Destination "$app\shaders"
+        }
     }
     # Stage just the mesh used in Phase 9. A splat file would take precedence.
     foreach ($file in 'avatar.vrm','icon.png','flesh.dll') {
@@ -81,6 +123,7 @@ if (!(Test-Path -LiteralPath "$settings\settings.json")) {
         ConvertTo-Json | Set-Content -LiteralPath "$settings\settings.json"
 }
 $env:BUDDY_DRAWBLOOD_MESH = Join-Path $app shaders
+if ($Tissue) { $env:BUDDY_DRAWBLOOD = $env:BUDDY_DRAWBLOOD_MESH }
 $env:BUDDY_BLOOD_GPU = $null
 $env:BUDDY_TRIAL = $null
 $log = Join-Path $app ('desktop-' + (Get-Date -Format yyyyMMdd-HHmmss-fff))

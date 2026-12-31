@@ -5,6 +5,36 @@ functions into SPIR-V 1.5 for Vulkan 1.2. The Windows suite checks RTX 4090 resu
 references. Metal source generation is covered by the separate hand-built
 Phase 0 test. Neither path uses WGSL.
 
+## Phase 11 · Run Buddy's soft tissue solver on the desktop
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase11.ps1 -Verify
+scanopy run -- pwsh -NoProfile -File .\phase11.ps1 -LaunchOnly
+~~~
+
+The launcher builds Buddy's 12 Blood Flesh Field passes and both Phase 10
+mesh shaders, then stages them with the Windows app in a separate Phase 11
+profile. Without switches it builds and launches. Use the Buddy tray menu
+to exit. The launcher needs the local companion integration, the Blood
+sources under Buddy's `tools/drawblood`, and the multi-buffer compute
+helpers in DrawBlood's `gpu/bnaga`. Assets stay local.
+
+Buddy's live pose drives the solver at 60 Hz with 12 substeps per active
+tick. The material model is Flesh Field. Phase 10 uses Buddy's original
+explicit force model. The mesh renderer reads the new deformation rows
+from the same wgpu DX12 device, alongside the Blood skinning output.
+Buddy still handles motion, scheduling, final vertex displacement,
+materials and desktop composition.
+
+`-Verify` runs the mesh test and a walk-to-seat comparison using
+independent Blood and WGSL Flesh Field histories. A third simulation
+removes solid contacts to measure their effect. The printed `tissue.json`
+reports displacement error on every mesh vertex with a nonzero tissue
+weight. Only tests read back deformation rows. The live log reports
+loaded modules, GPU startup timing, physics ticks, substeps and pictures.
+Check for 12 loaded stages, an empty WGSL override list, increasing
+tissue counters and `soft=true`. Idle bodies may temporarily stop stepping.
+
 ## Phase 10 · Run Blood mesh shaders in Buddy for Windows
 
 This integration requires a sibling Buddy checkout with the companion
