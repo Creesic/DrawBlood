@@ -1,0 +1,74 @@
+namespace drawblood
+
+fn G.pair(mut g:G, x:bnaga.ExprId, y:bnaga.ExprId) -> bnaga.ExprId {
+    let components = g.f.exprs.list([x,y])
+    g.expr(.Compose { ty:g.uv_type(),components })
+}
+fn G.xy(mut g:G, v:bnaga.ExprId) -> bnaga.ExprId { g.pair(g.x(v),g.y(v)) }
+fn G.duo(mut g:G, x:bnaga.ExprId) -> bnaga.ExprId { g.expr(.Splat { size:.Bi,value:x }) }
+fn G.four(mut g:G, x:bnaga.ExprId) -> bnaga.ExprId { g.expr(.Splat { size:.Quad,value:x }) }
+fn G.uint4(mut g:G) -> bnaga.TypeId {
+    g.m.types.insert(.None,.Vector { size:.Quad,scalar:bnaga.U32 },bnaga.Span {})
+}
+fn G.or_bits(mut g:G, a:bnaga.ExprId, b:bnaga.ExprId) -> bnaga.ExprId {
+    g.expr(.Binary { op:.InclusiveOr,left:a,right:b })
+}
+fn G.field(mut g:G, v:bnaga.ExprId, shift:u32, mask:u32) -> bnaga.ExprId { g.mask(g.shr(v,g.u(shift)),g.u(mask)) }
+fn G.part(mut g:G, part:bnaga.ExprId, a:u32, b:u32) -> bnaga.ExprId {
+    g.either(g.eq(part,g.u(a)),g.eq(part,g.u(b)))
+}
+fn G.mouth(mut g:G, part:bnaga.ExprId) -> bnaga.ExprId { g.either(g.part(part,5,6),g.eq(part,g.u(11))) }
+fn G.sign1(mut g:G, x:bnaga.ExprId) -> bnaga.ExprId { g.pick(g.ge(x,g.r(0.0)),g.r(1.0),g.r(-1.0)) }
+fn G.garment_id(mut g:G, code:bnaga.ExprId) -> bnaga.ExprId {
+    let bit = g.shl(g.u(1),g.sub(g.max(code,g.u(1)),g.u(1)))
+    g.pick(g.eq(code,g.u(0)),g.u(0),g.pick(g.eq(code,g.u(6)),g.u(1),bit))
+}
+fn G.project(mut g:G, start:u32, p:bnaga.ExprId) -> bnaga.ExprId {
+    let m = g.matrix([g.frame(start),g.frame(start+1),g.frame(start+2),g.frame(start+3)])
+    g.mul(m,g.pack(p,g.r(1.0)))
+}
+fn G.ret(mut g:G, value:bnaga.ExprId) { g.code.push(.Return { value:.Some(value) }) }
+fn G.pos(mut g:G) -> bnaga.ExprId { g.arg(g.quad,.BuiltIn(.Position { invariant:false })) }
+
+fn graphics(name:str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let m = bnaga.Module {}
+    let s = bnaga.Span {}
+    let real = m.types.insert(.None,.Scalar(bnaga.F32),s)
+    let word = m.types.insert(.None,.Scalar(bnaga.U32),s)
+    let tri = m.types.insert(.None,.Vector { size:.Tri,scalar:bnaga.F32 },s)
+    let quad = m.types.insert(.None,.Vector { size:.Quad,scalar:bnaga.F32 },s)
+    let g = G { m,real,word,tri,quad }
+    if name == "disc" { g.disc() }
+    else if name == "share" || name == "deep" { g.accumulate(name == "deep") }
+    else if name == "all" { g.fullscreen() }
+    else if name == "light" { g.illuminate() }
+    else { g.shrink() }
+    let root = g.take(0)
+    g.f.body.root = root
+    let vertex = name == "disc" || name == "all"
+    g.m.entry_points.push(bnaga.EntryPoint {
+        name:name.clone(),stage:if vertex { .Vertex } else { .Fragment },function:g.f,
+        workgroup_size:bnaga.WorkgroupSize { x:0,y:0,z:0 },
+        early_depth_test:.None,workgroup_overrides:.None,mesh_info:.None,
+        task_payload:.None,incoming_ray_payload:.None,
+    })
+    let uses:Vec<u8> = []
+    for i in 0..g.m.globals.len() {
+        uses.push(if i == 1 && name == "light" { bnaga.USE_READ | bnaga.USE_QUERY } else { bnaga.USE_READ })
+    }
+    validate_and_emit(g.m,uses)
+}
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let (g,pair) = G.compute()
+    g.place(pair)
+    g.code.push(.Return { value:.None })
+    let root = g.take(0)
+    let placed = finish(move g.m,move g.f,root,"place")
+    let status = emit_pass(move placed,64,[bnaga.ResourceBinding { group:0,binding:4 }])
+    if status != 0 { return status }
+    for name in ["disc","deep","share","all","shrink","light"] {
+        let result = graphics(name)
+        if result != 0 { return result }
+    }
+    0
+}

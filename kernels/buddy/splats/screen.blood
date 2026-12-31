@@ -1,0 +1,105 @@
+namespace drawblood
+
+fn G.fullscreen(mut g:G) {
+    let i = g.arg(g.word,.BuiltIn(.VertexIndex))
+    let x = g.sub(g.mul(g.float(g.mask(i,g.u(1))),g.r(4.0)),g.r(1.0))
+    let y = g.sub(g.mul(g.float(g.shr(i,g.u(1))),g.r(4.0)),g.r(1.0))
+    g.f.result = .Some(bnaga.FunctionResult { ty:g.quad,binding:.Some(.BuiltIn(.Position { invariant:false })) })
+    g.ret(g.pack(g.vec(x,y,g.r(0.0)),g.r(1.0)))
+}
+fn G.texture(mut g:G, move name:str, binding:u32, depth:bool) -> bnaga.ExprId {
+    let class:bnaga.ImageClass = if depth { .Depth { multi:false } } else { .Sampled { kind:.Float,multi:false } }
+    let ty = g.m.types.insert(.None,.Image { dim:.D2,arrayed:false,class },bnaga.Span {})
+    bind_buffer(mut g.m,mut g.f,move name,ty,.Handle,0,binding)
+}
+fn G.texel(mut g:G, image:bnaga.ExprId, px:bnaga.ExprId) -> bnaga.ExprId {
+    let coordinate = g.expr(.As { expr:px,target:bnaga.I32 })
+    g.expr(.ImageLoad { image,coordinate,array_index:.None,sample:.None,level:.Some(g.u(0)) })
+}
+fn G.shrink(mut g:G) {
+    g.rows("room",0,0,14)
+    let large = g.texture("large",6,false)
+    let px = g.one(.Floor,g.xy(g.pos()))
+    let k = g.bits(g.x(g.frame(10)))
+    let count = g.sq(k)
+    let base = g.mul(px,g.duo(g.float(k)))
+    let sum = g.local(g.quad,g.four(g.r(0.0)))
+    let cursor = g.local(g.word,g.u(0))
+    let top = g.mark()
+    let i = g.load(cursor)
+    g.break_if(g.ge(i,count))
+    let offset = g.pair(g.float(g.modulo(i,k)),g.float(g.div(i,k)))
+    g.put(sum,g.add(g.load(sum),g.texel(large,g.add(base,offset))))
+    g.put(cursor,g.add(i,g.u(1)))
+    g.cycle(top)
+    g.f.result = .Some(bnaga.FunctionResult { ty:g.quad,binding:.Some(loc(0,false)) })
+    g.ret(g.div(g.load(sum),g.four(g.float(count))))
+}
+
+fn G.noise(mut g:G, p:bnaga.ExprId) -> bnaga.ExprId {
+    let t = g.dot(p,g.pair(g.r(0.06711056),g.r(0.00583715)))
+    g.one(.Fract,g.mul(g.r(52.9829189),g.one(.Fract,t)))
+}
+fn G.far(mut g:G, z:bnaga.ExprId) -> bnaga.ExprId { g.add(g.mul(g.w(g.frame(2)),z),g.w(g.frame(3))) }
+fn G.spot(mut g:G, px:bnaga.ExprId, size:bnaga.ExprId, z:bnaga.ExprId) -> bnaga.ExprId {
+    let screen = g.sub(g.mul(g.div(px,size),g.duo(g.r(2.0))),g.duo(g.r(1.0)))
+    let ndc = g.mul(screen,g.pair(g.r(1.0),g.r(-1.0)))
+    let local = g.sub(g.mul(ndc,g.duo(g.far(z))),g.mul(g.xy(g.frame(2)),g.duo(z)))
+    let xy = g.div(g.sub(local,g.xy(g.frame(3))),g.pair(g.x(g.frame(0)),g.y(g.frame(1))))
+    g.vec(g.x(xy),g.y(xy),z)
+}
+fn G.spiral(mut g:G, i:bnaga.ExprId, turn:bnaga.ExprId, radius:bnaga.ExprId, count:f32) -> bnaga.ExprId {
+    let t = g.mul(g.add(g.float(i),turn),g.r(2.39996))
+    let r = g.mul(radius,g.one(.Sqrt,g.div(g.add(g.float(i),g.r(0.5)),g.r(count))))
+    g.mul(g.pair(g.one(.Cos,t),g.one(.Sin,t)),g.duo(r))
+}
+fn G.inside(mut g:G, x:bnaga.ExprId, bound:bnaga.ExprId) -> bnaga.ExprId {
+    g.both(g.ge(x,g.r(0.0)),g.lt(x,bound))
+}
+
+@derive(Copy)
+struct Surface { colors:bnaga.ExprId, ways:bnaga.ExprId, px:bnaga.ExprId, size:bnaga.ExprId, p:bnaga.ExprId, n:bnaga.ExprId }
+fn G.hidden(mut g:G, s:Surface, reach:f32, turn:bnaga.ExprId) -> bnaga.ExprId {
+    let sum = g.local(g.real,g.r(0.0))
+    let cursor = g.local(g.word,g.u(0))
+    let top = g.mark()
+    let i = g.load(cursor)
+    g.break_if(g.ge(i,g.u(14)))
+    g.put(cursor,g.add(i,g.u(1)))
+    let disk = g.spiral(i,turn,g.r(reach),14.0)
+    let projected = g.div(g.mul(disk,g.duo(g.x(g.frame(0)))),g.duo(g.far(g.z(s.p))))
+    let q = g.add(s.px,g.mul(g.mul(projected,g.duo(g.x(s.size))),g.duo(g.r(0.5))))
+    let valid = g.both(g.inside(g.x(q),g.x(s.size)),g.inside(g.y(q),g.y(s.size)))
+    let start = g.mark()
+    let w = g.w(g.texel(s.colors,q))
+    let covered = g.ge(w,g.r(0.001))
+    let mark = g.mark()
+    let z = g.div(g.w(g.texel(s.ways,q)),w)
+    let d = g.sub(g.spot(q,s.size,z),s.p)
+    let len = g.length(d)
+    let amount = g.max(g.sub(g.sub(g.dot(d,s.n),g.r(0.0003)),g.r(0.04*reach)),g.r(0.0))
+    let fade = g.less1(g.smooth(0.6*reach,2.2*reach,len))
+    g.put(sum,g.add(g.load(sum),g.mul(g.div(amount,g.add(len,g.r(1e-5))),fade)))
+    g.when(covered,mark)
+    g.when(valid,start)
+    g.cycle(top)
+    g.div(g.load(sum),g.r(14.0))
+}
+fn G.lit_at(mut g:G, s:Surface, image:bnaga.ExprId, sampler:bnaga.ExprId, turn:bnaga.ExprId) -> bnaga.ExprId {
+    let soft = g.frame(9)
+    let q = g.project(4,g.add(s.p,g.scale(s.n,g.z(soft))))
+    let xy = g.add(g.mul(g.xy(q),g.pair(g.r(0.5),g.r(-0.5))),g.duo(g.r(0.5)))
+    let ref_z = g.sub(g.z(q),g.y(soft))
+    let sum = g.local(g.real,g.r(0.0))
+    let cursor = g.local(g.word,g.u(0))
+    let top = g.mark()
+    let i = g.load(cursor)
+    g.break_if(g.ge(i,g.u(12)))
+    let coordinate = g.add(xy,g.spiral(i,turn,g.x(soft),12.0))
+    let lit = g.expr(.ImageSample { image,sampler,coordinate,level:.Zero,
+        gather:.None,array_index:.None,offset:.None,depth_ref:.Some(ref_z),clamp_to_edge:false })
+    g.put(sum,g.add(g.load(sum),lit))
+    g.put(cursor,g.add(i,g.u(1)))
+    g.cycle(top)
+    g.div(g.load(sum),g.r(12.0))
+}

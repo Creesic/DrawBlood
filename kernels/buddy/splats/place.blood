@@ -1,0 +1,182 @@
+namespace drawblood
+
+// Each disk has two tangents and a centre. During skinning, the tangent
+// also moves with the local gradient of its joint weight.
+@derive(Copy)
+struct Disk { p:bnaga.ExprId, u:bnaga.ExprId, v:bnaga.ExprId }
+@derive(Copy)
+struct Rows { a:bnaga.ExprId, b:bnaga.ExprId, c:bnaga.ExprId }
+
+fn G.signed(mut g:G, x:bnaga.ExprId, shift:u32, width:u32) -> bnaga.ExprId {
+    let sign = 1u32 << (width-1)
+    let n = g.field(x,shift,sign*2-1)
+    g.sub(g.float(g.expr(.Binary { op:.ExclusiveOr,left:n,right:g.u(sign) })),g.float(g.u(sign)))
+}
+fn G.low(mut g:G, x:bnaga.ExprId) -> bnaga.ExprId { g.signed(x,0,16) }
+fn G.high(mut g:G, x:bnaga.ExprId) -> bnaga.ExprId { g.signed(x,16,16) }
+fn G.disk_vars(mut g:G, d:Disk) -> Disk {
+    Disk { p:g.local(g.tri,d.p),u:g.local(g.tri,d.u),v:g.local(g.tri,d.v) }
+}
+fn G.triplet(mut g:G, slot:u64, i:bnaga.ExprId, stride:u32) -> Rows {
+    Rows { a:g.read(slot,g.offset(i,stride,0)),b:g.read(slot,g.offset(i,stride,1)),c:g.read(slot,g.offset(i,stride,2)) }
+}
+fn G.turned(mut g:G, m:Rows, v:bnaga.ExprId) -> bnaga.ExprId {
+    g.vec(g.dot(g.xyz(m.a),v),g.dot(g.xyz(m.b),v),g.dot(g.xyz(m.c),v))
+}
+fn G.translation(mut g:G, m:Rows) -> bnaga.ExprId { g.vec(g.w(m.a),g.w(m.b),g.w(m.c)) }
+fn G.ride(mut g:G, to:Disk, m:Rows, w:bnaga.ExprId, made:Disk) {
+    let d = g.add(g.turned(m,made.p),g.translation(m))
+    g.put(to.p,g.add(g.load(to.p),g.scale(d,g.x(w))))
+    g.put(to.u,g.add(g.add(g.load(to.u),g.scale(d,g.y(w))),g.scale(g.turned(m,made.u),g.x(w))))
+    g.put(to.v,g.add(g.add(g.load(to.v),g.scale(d,g.z(w))),g.scale(g.turned(m,made.v),g.x(w))))
+}
+fn G.tissue(mut g:G, now:Disk, bare:Disk, still:Disk, a:bnaga.ExprId, b:bnaga.ExprId, weights:bnaga.ExprId) {
+    let ids:Vec<bnaga.ExprId> = [g.mask(a,g.u(65535)),g.shr(a,g.u(16)),g.mask(b,g.u(65535)),g.shr(b,g.u(16))]
+    let w = g.one(.Unpack4x8unorm,weights)
+    let much = g.dot(w,g.four(g.r(1.0)))
+    let cols:Vec<bnaga.ExprId> = []
+    for j in 0..3 {
+        let sum = g.four(g.r(0.0))
+        for k in 0..4 {
+            sum = g.add(sum,g.mul(g.four(g.lane(w,k.to_u32())),g.read(6,g.offset(ids[k],3,j.to_u32()))))
+        }
+        cols.push(sum)
+    }
+    let m = Rows { a:cols[0],b:cols[1],c:cols[2] }
+    let p = g.load(still.p)
+    let pos = g.add(g.load(now.p),g.scale(g.sub(p,g.load(bare.p)),much))
+    g.put(now.p,g.clear_contact(7,g.add(g.add(pos,g.turned(m,p)),g.translation(m)),much))
+    let u = g.load(still.u)
+    let v = g.load(still.v)
+    g.put(now.u,g.add(g.load(now.u),g.add(g.scale(g.sub(u,g.load(bare.u)),much),g.turned(m,u))))
+    g.put(now.v,g.add(g.load(now.v),g.add(g.scale(g.sub(v,g.load(bare.v)),much),g.turned(m,v))))
+}
+fn G.stretch(mut g:G, d:Disk, part:bnaga.ExprId, color:bnaga.ExprId) {
+    let pinch = g.frame(5)
+    let material = g.bits(g.w(pinch))
+    let same = g.eq(g.garment_id(g.shr(color,g.u(28))),material)
+    let active = g.both(g.part(part,9,10),g.both(g.ne(material,g.u(0)),same))
+    let start = g.mark()
+    let centre = g.frame(4)
+    let by = g.xyz(pinch)
+    let delta = g.sub(g.load(d.p),g.xyz(centre))
+    let w = g.max(g.less1(g.mul(g.dot(delta,delta),g.w(centre))),g.r(0.0))
+    let grad = g.scale(delta,g.mul(g.mul(g.r(-4.0),w),g.w(centre)))
+    g.put(d.p,g.add(g.load(d.p),g.scale(by,g.sq(w))))
+    for target in [d.u,d.v] {
+        let axis = g.load(target)
+        g.put(target,g.add(axis,g.scale(by,g.dot(grad,axis))))
+    }
+    g.when(active,start)
+}
+
+// Octahedral normal, 12 bits per component. The top byte carries occlusion.
+fn G.oct_lane(mut g:G, x:bnaga.ExprId, y:bnaga.ExprId, z:bnaga.ExprId) -> bnaga.ExprId {
+    let f = g.pick(g.ge(z,g.r(0.0)),x,g.mul(g.less1(g.one(.Abs,y)),g.sign1(x)))
+    g.uint(g.add(g.one(.Round,g.mul(f,g.r(2047.0))),g.r(2048.0)))
+}
+fn G.normal_word(mut g:G, n:bnaga.ExprId, p:bnaga.ExprId, part:bnaga.ExprId) -> bnaga.ExprId {
+    let face = g.frame(2)
+    let px = g.x(p)
+    let depth = g.sub(g.sub(g.y(face),g.z(p)),g.mul(g.mul(g.r(6.0),px),px))
+    let q = g.div(g.max(depth,g.r(0.0)),g.add(g.r(0.004),g.mul(g.r(0.3),g.x(g.frame(3)))))
+    let mouth = g.div(g.r(1.0),g.add(g.r(1.0),g.sq(q)))
+    let blink = g.pick(g.gt(px,g.r(0.0)),g.z(face),g.w(face))
+    let eye = g.either(g.part(part,1,2),g.eq(part,g.u(13)))
+    let dark = g.pick(eye,g.less1(g.smooth(0.86,1.0,blink)),g.pick(g.mouth(part),mouth,g.r(1.0)))
+    let a = g.one(.Abs,n)
+    let sum = g.add(g.add(g.x(a),g.y(a)),g.z(a))
+    let x = g.div(g.x(n),sum)
+    let y = g.div(g.y(n),sum)
+    let way = g.or_bits(g.oct_lane(x,y,g.z(n)),g.shl(g.oct_lane(y,x,g.z(n)),g.u(12)))
+    g.or_bits(way,g.shl(g.uint(g.one(.Round,g.mul(dark,g.r(255.0)))),g.u(24)))
+}
+fn G.grow(mut g:G, axis:bnaga.ExprId, packed:bnaga.ExprId, base:u32, along:bnaga.ExprId) -> bnaga.ExprId {
+    let level = g.uint(g.w(g.frame(1)))
+    let shift = g.offset(level,8,base)
+    let extra = g.float(g.mask(g.shr(packed,shift),g.u(15)))
+    let grow = g.pick(g.gt(level,g.u(0)),g.add(g.r(1.0),g.mul(g.r(0.2),extra)),g.r(1.0))
+    g.scale(g.scale(axis,grow),along)
+}
+fn G.store_disk(mut g:G, i:bnaga.ExprId, made:Disk, now:Disk, n:bnaga.ExprId, color:bnaga.ExprId, packed:bnaga.ExprId) {
+    let part = g.field(color,24,15)
+    g.stretch(now,part,color)
+    let m = g.cross(made.u,made.v)
+    let u = g.load(now.u)
+    let v = g.load(now.v)
+    let a = g.cross(u,v)
+    let mm = g.max(g.dot(m,m),g.r(1e-30))
+    let aa = g.max(g.dot(a,a),g.r(1e-30))
+    let nx = g.over(g.scale(g.cross(v,a),g.dot(n,made.u)),aa)
+    let ny = g.over(g.scale(g.cross(a,u),g.dot(n,made.v)),aa)
+    let nz = g.over(g.scale(a,g.div(g.dot(n,m),g.one(.Sqrt,mm))),g.one(.Sqrt,aa))
+    let word = g.normal_word(g.unit(g.add(g.add(nx,ny),nz)),made.p,part)
+    let pull = g.one(.Sqrt,g.one(.Sqrt,g.div(aa,mm)))
+    let along = g.pick(g.gt(pull,g.r(1.05)),g.min(pull,g.r(1.5)),g.r(1.0))
+    let x = g.grow(u,packed,8,along)
+    let y = g.grow(v,packed,12,along)
+    let p = g.load(now.p)
+    let first = g.f.exprs.list([g.bits(g.x(p)),g.bits(g.y(p)),g.bits(g.z(p)),word])
+    let ty = g.uint4()
+    g.put(g.at(4,g.offset(i,2,0)),g.expr(.Compose { ty,components:first }))
+    let ab = g.one(.Pack2x16float,g.xy(x))
+    let cd = g.one(.Pack2x16float,g.pair(g.z(x),g.x(y)))
+    let ef = g.one(.Pack2x16float,g.pair(g.y(y),g.z(y)))
+    let second = g.f.exprs.list([ab,cd,ef,color])
+    g.put(g.at(4,g.offset(i,2,1)),g.expr(.Compose { ty,components:second }))
+}
+
+fn G.place(mut g:G, pair:bnaga.TypeId) {
+    let words = g.uint4()
+    g.bind("her",g.quad,16,7,false)
+    g.bind("splats",words,16,0,false)
+    g.bind("rides",pair,8,0,false)
+    g.bind("rows",g.quad,16,0,false)
+    g.bind("placed",words,16,0,true)
+    g.bind("softs",g.word,4,0,false)
+    g.bind("flesh",g.quad,16,0,false)
+    g.bind("near",g.quad,16,53,false)
+    g.bind("ease",g.quad,16,0,false)
+    let id = g.f.exprs.push(.FunctionArgument(0),bnaga.Span {})
+    let i = g.x(id)
+    g.stop_if(g.ge(i,g.bits(g.x(g.frame(2)))))
+    let a = g.read(1,g.offset(i,2,0))
+    let b = g.read(1,g.offset(i,2,1))
+    let lo = g.frame(0)
+    let pos = g.vec(g.float(g.field(g.x(a),0,65535)),g.float(g.shr(g.x(a),g.u(16))),g.float(g.field(g.y(a),0,65535)))
+    let p = g.add(g.xyz(lo),g.mul(g.over(pos,g.r(65535.0)),g.xyz(g.frame(1))))
+    let u = g.scale(g.over(g.vec(g.high(g.y(a)),g.low(g.z(a)),g.high(g.z(a))),g.r(32767.0)),g.w(lo))
+    let v = g.scale(g.over(g.vec(g.low(g.w(a)),g.high(g.w(a)),g.low(g.x(b))),g.r(32767.0)),g.w(lo))
+    let n = g.unit(g.vec(g.signed(g.x(b),16,8),g.signed(g.x(b),24,8),g.signed(g.z(b),0,8)))
+    let made = Disk { p,u,v }
+    let now = g.disk_vars(made)
+    let bare = g.disk_vars(made)
+    let still = g.disk_vars(made)
+    let count = g.div(g.size(5),g.u(3))
+    let link = g.min(i,g.sub(count,g.u(1)))
+    let weights = g.read(5,g.offset(link,3,2))
+    let soft = g.both(g.ne(g.bits(g.y(g.frame(3))),g.u(0)),g.both(g.lt(i,count),g.ne(weights,g.u(0))))
+    let cursor = g.local(g.word,g.w(b))
+    let end = g.add(g.w(b),g.field(g.z(b),8,255))
+    let top = g.mark()
+    let k = g.load(cursor)
+    g.break_if(g.ge(k,end))
+    let r = g.read(2,k)
+    let w = g.over(g.vec(g.high(g.x(r)),g.low(g.y(r)),g.high(g.y(r))),g.r(32767.0))
+    let joint = g.field(g.x(r),0,65535)
+    g.ride(now,g.triplet(3,joint,3),w,made)
+    let begin = g.mark()
+    let by = g.bits(g.x(g.read(8,g.offset(joint,4,3))))
+    let valid = g.ne(by,g.u(4294967295))
+    let start = g.mark()
+    g.ride(bare,g.triplet(3,by,3),w,made)
+    g.ride(still,g.triplet(8,joint,4),w,made)
+    g.when(valid,start)
+    g.when(soft,begin)
+    g.put(cursor,g.add(k,g.u(1)))
+    g.cycle(top)
+    let mark = g.mark()
+    g.tissue(now,bare,still,g.read(5,g.offset(link,3,0)),g.read(5,g.offset(link,3,1)),weights)
+    g.when(soft,mark)
+    g.store_disk(i,made,now,n,g.y(b),g.z(b))
+}

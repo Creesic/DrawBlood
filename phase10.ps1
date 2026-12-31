@@ -5,10 +5,14 @@ param(
     [switch]$Verify,
     [switch]$LaunchOnly,
     [switch]$Tissue,
-    [switch]$Graphics
+    [switch]$Graphics,
+    [switch]$Splats
 )
 $ErrorActionPreference = 'Stop'
-if ($Graphics) { $Tissue = $true }
+if ($Graphics -and $Splats) { throw 'Choose one desktop renderer.' }
+if ($Graphics -or $Splats) { $Tissue = $true }
+$env:BUDDY_DRAWBLOOD_SPLATS = $null
+$env:BUDDY_DRAWBLOOD_MESH = $null
 $env:BUDDY_DRAWBLOOD_GRAPHICS = if ($Graphics) { '1' } else { $null }
 if (($LaunchOnly -and ($Verify -or $BuildOnly)) -or ($Verify -and $BuildOnly)) {
     throw 'Choose one of -BuildOnly, -Verify or -LaunchOnly.'
@@ -24,9 +28,11 @@ if (!$LaunchOnly) {
     $env:BLOOD_JOBS = '4'
     $env:BLOOD_CACHE_DIR = Join-Path $env:XR_WORK_DIR cache
     $env:LOCALAPPDATA = Join-Path $env:XR_WORK_DIR local
-    $shaders = Join-Path $env:XR_OUT_DIR desktop
-    scanopy run -- python -B "$PSScriptRoot\tools\buddy_desktop.py" $shaders
-    if ($LASTEXITCODE) { throw 'Desktop shader compilation failed.' }
+    if (!$Splats) {
+        $shaders = Join-Path $env:XR_OUT_DIR desktop
+        scanopy run -- python -B "$PSScriptRoot\tools\buddy_desktop.py" $shaders
+        if ($LASTEXITCODE) { throw 'Desktop shader compilation failed.' }
+    }
 }
 . G:\xr\config\BuildPaths.ps1 -Checkout $Buddy -Variant phase10 | Out-Null
 Set-Location -LiteralPath $Buddy
@@ -34,7 +40,7 @@ if ($Tissue) {
     # Share the release dependencies with the same checkout's mesh build.
     # Keep model files, shader staging, logs and settings separate.
     $target = $env:CARGO_TARGET_DIR
-    $variant = if ($Graphics) { 'phase12' } else { 'phase11' }
+    $variant = if ($Splats) { 'phase13' } elseif ($Graphics) { 'phase12' } else { 'phase11' }
     . G:\xr\config\BuildPaths.ps1 -Checkout $Buddy -Variant $variant | Out-Null
     $env:CARGO_TARGET_DIR = $target
     $env:DRAWBLOOD_ROOT = $PSScriptRoot
@@ -69,7 +75,15 @@ if (!$LaunchOnly) {
             scanopy run -- python -B .\tools\drawblood\build.py --integrator original
             if ($LASTEXITCODE) { throw 'Blood tissue compilation or validation failed.' }
         }
-        if ($Graphics) {
+        if ($Splats) {
+            if (!(Select-String -LiteralPath .\companion\src\layer.rs -Pattern 'BUDDY_DRAWBLOOD_SPLATS' -Quiet)) {
+                throw 'Buddy needs the Phase 13 desktop splat adapter.'
+            }
+            scanopy run -- python -B "$PSScriptRoot\tools\buddy_splats.py" $Buddy
+            if ($LASTEXITCODE) { throw 'Blood splat compilation or validation failed.' }
+            $shaders = $out
+            $meshFiles = 'splats.json','place.spv','disc.spv','deep.spv','share.spv','all.spv','light.spv','shrink.spv'
+        } elseif ($Graphics) {
             if (!(Select-String -LiteralPath .\companion\src\render\drawblood.rs -Pattern 'BUDDY_DRAWBLOOD_GRAPHICS' -Quiet)) {
                 throw 'Buddy needs the Phase 12 desktop graphics adapter.'
             }
@@ -83,7 +97,17 @@ if (!$LaunchOnly) {
         }
         scanopy run -- cargo build --release --locked -j 5 -p companion --features drawblood --bin companion
         if ($LASTEXITCODE) { throw 'Companion release build failed.' }
-        if ($Verify) {
+        if ($Verify -and $Splats) {
+            $report = Join-Path $out ('verify-' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $report | Out-Null
+            $env:BUDDY_MESH_REPORT = $report
+            $env:BUDDY_DRAWBLOOD_SPLATS = $shaders
+            scanopy run -- cargo test --release --locked -j 5 -p companion --features drawblood --lib splats::tests::blood_desktop_splats -- --ignored --exact --nocapture
+            if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$report\splats-report.json")) {
+                throw "Buddy splat comparison failed or did not run. Check $report"
+            }
+            Write-Output "Splat comparison: $report\splats-report.json"
+        } elseif ($Verify) {
             $env:BUDDY_DRAWBLOOD_MESH = $shaders
             if ($Tissue) {
                 $report = Join-Path $out ('verify-' + [guid]::NewGuid().ToString('N'))
@@ -120,7 +144,8 @@ if (!$LaunchOnly) {
             Copy-Item -LiteralPath "$out\$stage.spv" -Destination "$app\shaders"
         }
     }
-    # Stage just the mesh used in Phase 9. A splat file would take precedence.
+    # Buddy locates assets by avatar.vrm, then prefers phalia.splats when present.
+    if ($Splats) { Copy-Item -LiteralPath assets\phalia.splats -Destination "$app\assets" }
     foreach ($file in 'avatar.vrm','icon.png','flesh.dll') {
         Copy-Item -LiteralPath "assets\$file" -Destination "$app\assets"
     }
@@ -144,8 +169,10 @@ if (!(Test-Path -LiteralPath "$settings\settings.json")) {
     @{tall=500; flesh=$true; notices=$false; screen_light=$false; company='Never'; move_aside='Off'} |
         ConvertTo-Json | Set-Content -LiteralPath "$settings\settings.json"
 }
-$env:BUDDY_DRAWBLOOD_MESH = Join-Path $app shaders
-if ($Tissue) { $env:BUDDY_DRAWBLOOD = $env:BUDDY_DRAWBLOOD_MESH }
+$bundle = Join-Path $app shaders
+if ($Splats) { $env:BUDDY_DRAWBLOOD_SPLATS = $bundle }
+else { $env:BUDDY_DRAWBLOOD_MESH = $bundle }
+if ($Tissue) { $env:BUDDY_DRAWBLOOD = $bundle }
 $env:BUDDY_BLOOD_GPU = $null
 $env:BUDDY_TRIAL = $null
 $log = Join-Path $app ('desktop-' + (Get-Date -Format yyyyMMdd-HHmmss-fff))

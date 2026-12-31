@@ -1,34 +1,5 @@
 namespace drawblood
 
-fn loc(slot:u32, varying:bool) -> bnaga.Binding {
-    .Location { location:slot, blend_src:.None, per_primitive:false,
-        interpolation:if varying { .Some(.Perspective) } else { .None },
-        sampling:if varying { .Some(.Center) } else { .None } }
-}
-
-fn G.arg(mut g:G, ty:bnaga.TypeId, binding:bnaga.Binding) -> bnaga.ExprId {
-    let ix = g.f.arguments.len().to_u32()
-    g.f.arguments.push(bnaga.FunctionArgument { name:.None, ty, binding:.Some(binding) })
-    g.f.exprs.push(.FunctionArgument(ix),bnaga.Span {})
-}
-
-// The app exposes storage and uniforms in aligned 16-byte rows.
-fn G.rows(mut g:G, move name:str, group:u32, binding:u32, count:u32) {
-    let size:bnaga.ArraySize = if count == 0 { .Dynamic } else { .Constant(count) }
-    let space:bnaga.AddressSpace = if count == 0 { .Storage { access:bnaga.ACCESS_LOAD } } else { .Uniform }
-    let ty = g.m.types.insert(.None,.Array { base:g.quad,size,stride:16 },bnaga.Span {})
-    g.buf.push(bind_buffer(mut g.m,mut g.f,move name,ty,space,group,binding))
-}
-fn G.uv_type(mut g:G) -> bnaga.TypeId {
-    g.m.types.insert(.None,.Vector { size:.Bi,scalar:bnaga.F32 },bnaga.Span {})
-}
-fn G.matrix(mut g:G, cols:Vec<bnaga.ExprId>) -> bnaga.ExprId {
-    let ty = g.m.types.insert(.None,.Matrix { columns:.Quad,rows:.Quad,scalar:bnaga.F32 },bnaga.Span {})
-    let components = g.f.exprs.list(cols)
-    g.expr(.Compose { ty,components })
-}
-fn G.frame(mut g:G, k:u32) -> bnaga.ExprId { g.read(0,g.u(k)) }
-
 fn G.vertex_out(mut g:G, p:bnaga.ExprId, n:bnaga.ExprId, uv:bnaga.ExprId, color:bnaga.ExprId) {
     let view = g.matrix([g.frame(0),g.frame(1),g.frame(2),g.frame(3)])
     let clip = g.mul(view,g.pack(p,g.r(1.0)))
@@ -45,12 +16,6 @@ fn G.vertex_out(mut g:G, p:bnaga.ExprId, n:bnaga.ExprId, uv:bnaga.ExprId, color:
     g.code.push(.Return { value:.Some(result) })
 }
 
-fn G.pixel(mut g:G, color:bnaga.ExprId, alpha:bnaga.ExprId) {
-    g.f.result = .Some(bnaga.FunctionResult { ty:g.quad,binding:.Some(loc(0,false)) })
-    let result = g.pack(color,alpha)
-    g.code.push(.Return { value:.Some(result) })
-}
-fn G.rgb(mut g:G, r:f32, b:f32, c:f32) -> bnaga.ExprId { g.vec(g.r(r),g.r(b),g.r(c)) }
 fn G.light(mut g:G, n:bnaga.ExprId) -> bnaga.ExprId { g.dot(n,g.rgb(0.35,0.62,0.70)) }
 
 fn G.sign_bit(mut g:G, bits:bnaga.ExprId, k:bnaga.ExprId) -> bnaga.ExprId {

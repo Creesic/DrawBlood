@@ -5,6 +5,47 @@ functions into SPIR-V 1.5 for Vulkan 1.2. The Windows suite checks RTX 4090 resu
 references. Metal source generation is covered by the separate hand-built
 Phase 0 test. Neither path uses WGSL.
 
+## Phase 13 · Render Gaussian splats in Buddy for Windows
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase13.ps1 -Verify
+scanopy run -- pwsh -NoProfile -File .\phase13.ps1 -LaunchOnly
+~~~
+
+Use the same local compiler helpers and Buddy checkout as Phase 12,
+with the desktop splat adapter in `companion/src/splats.rs` and
+`layer.rs`. Buddy looks for `assets/avatar.vrm` to find the asset folder
+and prefers `assets/phalia.splats` when both files exist. The launcher
+stages both locally and keeps the Phase 13 settings and logs separate.
+With no switches it builds and opens Buddy. Use the tray menu to exit.
+
+Seven Blood entry points in `kernels/buddy/splats` run on the app's wgpu
+DX12 device alongside the 12 Flesh Field passes.
+
+| Entry | Role |
+| --- | --- |
+| `place` | Decode packed positions and axes, apply joint and tissue motion, and repack the deformed splats |
+| `disc`, `deep` | Project the enclosing triangles and render shadow and camera depth |
+| `share` | Accumulate Gaussian-weighted color, normals, depth and material properties |
+| `all`, `light`, `shrink` | Draw fullscreen triangles, resolve lighting and occlusion, and downsample into the desktop surface |
+
+`tools/buddy_splats.py` builds the typed Blood IR with Buddy's builder
+and geometry helpers. It validates SPIR-V, checks reflected bindings and
+stage interfaces, and writes the module hashes to `splats.json`. The
+launcher points `BUDDY_DRAWBLOOD_SPLATS` at the staged modules. Check
+the log for the adapter, seven stage names, increasing presentation
+counts and `soft=true`. The desktop uses full density and renders at
+twice the output resolution on each axis.
+
+`-Verify` renders five 768×768 comparisons against Buddy's WGSL path.
+They cover full, half and quarter density, a rotated pose with facial
+controls, and a frame after 12 tissue steps. Both renderers read the
+same simulation buffers. The verification folder contains the Blood
+frames and `splats-report.json`. Each frame must have over 5,000
+visible pixels. Fewer than 1% of the visible count may differ by
+more than two levels in any channel. Mean absolute error, normalized
+by visible pixels and four channels, must be below 0.25 levels.
+
 ## Phase 12 · Draw the desktop avatar and scene with Blood
 
 ~~~powershell

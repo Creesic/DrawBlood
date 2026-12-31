@@ -29,54 +29,6 @@ fn G.borne(mut g:G, slot:u64, joints:bnaga.ExprId, weights:bnaga.ExprId,
     (g.add(centre,g.scale(g.sub(pos,centre),expand)),g.xyz(g.mul(m,g.pack(normal,g.r(0.0)))))
 }
 
-fn G.clear_contact(mut g:G, p:bnaga.ExprId, much:bnaga.ExprId) -> bnaga.ExprId {
-    let counts = g.read(3,g.u(4))
-    let out = g.local(g.tri,p)
-    let active = g.gt(g.add(g.x(counts),g.y(counts)),g.r(0.0))
-    let begin = g.mark()
-    let origin = g.xyz(g.read(3,g.u(3)))
-    let axes:Vec<bnaga.ExprId> = []
-    for j in 0..3 { axes.push(g.xyz(g.read(3,g.u(j.to_u32())))) }
-    let ty = g.m.types.insert(.None,.Matrix { columns:.Tri,rows:.Tri,scalar:bnaga.F32 },bnaga.Span {})
-    let components = g.f.exprs.list(axes)
-    let view = g.expr(.Compose { ty,components })
-    let q = g.local(g.tri,g.mul(g.sub(p,origin),view))
-    for kind in 0..2 {
-        let cursor = g.local(g.word,g.u(0))
-        let top = g.mark()
-        let k = g.load(cursor)
-        g.break_if(g.ge(g.float(k),g.lane(counts,kind.to_u32())))
-        g.put(cursor,g.add(k,g.u(1)))
-        if kind == 0 {
-            let s = g.read(3,g.add(k,g.u(5)))
-            let pos = g.load(q)
-            let a = g.away(s,pos)
-            let inside = g.lt(g.w(a),g.r(0.0))
-            let start = g.mark()
-            let x = g.min(g.sub(g.x(pos),g.y(s)),g.sub(g.z(s),g.x(pos)))
-            let deep = g.vec(x,g.sub(g.x(s),g.y(pos)),g.sub(g.w(s),g.z(pos)))
-            let t = g.div(deep,g.max(g.one(.Abs,g.xyz(a)),g.splat(g.r(1e-6))))
-            let d = g.min(g.x(t),g.min(g.y(t),g.z(t)))
-            g.put(q,g.add(pos,g.scale(g.scale(g.xyz(a),d),much)))
-            g.when(inside,start)
-        } else {
-            let root = g.read(3,g.offset(k,4,13))
-            let prev = root
-            for j in 0..3 {
-                let next = g.read(3,g.offset(k,4,14+j.to_u32()))
-                let pos = g.load(q)
-                let (a,_) = g.beside(g.xyz(prev),g.xyz(next),g.w(root),pos)
-                g.put(q,g.sub(pos,g.scale(g.scale(g.xyz(a),g.min(g.w(a),g.r(0.0))),much)))
-                prev = next
-            }
-        }
-        g.cycle(top)
-    }
-    g.put(out,g.add(g.mul(view,g.load(q)),origin))
-    g.when(active,begin)
-    g.load(out)
-}
-
 fn G.deform(mut g:G, p:bnaga.ExprId, n:bnaga.ExprId, soft:bnaga.ExprId,
             joints:bnaga.ExprId, firm:bnaga.ExprId, at:bnaga.ExprId, normal:bnaga.ExprId, pivot:bnaga.ExprId) {
     let active = g.both(g.eq(g.w(g.frame(4)),g.r(3.0)),g.ne(g.z(soft),g.u(0)))
@@ -102,7 +54,7 @@ fn G.deform(mut g:G, p:bnaga.ExprId, n:bnaga.ExprId, soft:bnaga.ExprId,
         dn.push(g.dot(g.pack(sn,g.r(0.0)),row))
     }
     let pos = g.add(g.load(p),g.scale(g.sub(still,bare),much))
-    g.put(p,g.clear_contact(g.add(pos,g.vec(dp[0],dp[1],dp[2])),much))
+    g.put(p,g.clear_contact(3,g.add(pos,g.vec(dp[0],dp[1],dp[2])),much))
     let delta = g.add(g.scale(g.sub(sn,bn),much),g.vec(dn[0],dn[1],dn[2]))
     g.put(n,g.add(g.load(n),delta))
     g.when(active,start)

@@ -1,0 +1,85 @@
+namespace drawblood
+
+fn loc(slot:u32, varying:bool) -> bnaga.Binding {
+    .Location { location:slot, blend_src:.None, per_primitive:false,
+        interpolation:if varying { .Some(.Perspective) } else { .None },
+        sampling:if varying { .Some(.Center) } else { .None } }
+}
+
+fn G.arg(mut g:G, ty:bnaga.TypeId, binding:bnaga.Binding) -> bnaga.ExprId {
+    let ix = g.f.arguments.len().to_u32()
+    g.f.arguments.push(bnaga.FunctionArgument { name:.None, ty, binding:.Some(binding) })
+    g.f.exprs.push(.FunctionArgument(ix),bnaga.Span {})
+}
+
+// The app exposes storage and uniforms in aligned 16-byte rows.
+fn G.rows(mut g:G, move name:str, group:u32, binding:u32, count:u32) {
+    let size:bnaga.ArraySize = if count == 0 { .Dynamic } else { .Constant(count) }
+    let space:bnaga.AddressSpace = if count == 0 { .Storage { access:bnaga.ACCESS_LOAD } } else { .Uniform }
+    let ty = g.m.types.insert(.None,.Array { base:g.quad,size,stride:16 },bnaga.Span {})
+    g.buf.push(bind_buffer(mut g.m,mut g.f,move name,ty,space,group,binding))
+}
+fn G.uv_type(mut g:G) -> bnaga.TypeId {
+    g.m.types.insert(.None,.Vector { size:.Bi,scalar:bnaga.F32 },bnaga.Span {})
+}
+fn G.matrix(mut g:G, cols:Vec<bnaga.ExprId>) -> bnaga.ExprId {
+    let ty = g.m.types.insert(.None,.Matrix { columns:.Quad,rows:.Quad,scalar:bnaga.F32 },bnaga.Span {})
+    let components = g.f.exprs.list(cols)
+    g.expr(.Compose { ty,components })
+}
+fn G.frame(mut g:G, k:u32) -> bnaga.ExprId { g.read(0,g.u(k)) }
+
+fn G.pixel(mut g:G, color:bnaga.ExprId, alpha:bnaga.ExprId) {
+    g.f.result = .Some(bnaga.FunctionResult { ty:g.quad,binding:.Some(loc(0,false)) })
+    let result = g.pack(color,alpha)
+    g.code.push(.Return { value:.Some(result) })
+}
+fn G.rgb(mut g:G, r:f32, b:f32, c:f32) -> bnaga.ExprId { g.vec(g.r(r),g.r(b),g.r(c)) }
+
+fn G.clear_contact(mut g:G, slot:u64, p:bnaga.ExprId, much:bnaga.ExprId) -> bnaga.ExprId {
+    let counts = g.read(slot,g.u(4))
+    let out = g.local(g.tri,p)
+    let active = g.gt(g.add(g.x(counts),g.y(counts)),g.r(0.0))
+    let begin = g.mark()
+    let origin = g.xyz(g.read(slot,g.u(3)))
+    let axes:Vec<bnaga.ExprId> = []
+    for j in 0..3 { axes.push(g.xyz(g.read(slot,g.u(j.to_u32())))) }
+    let ty = g.m.types.insert(.None,.Matrix { columns:.Tri,rows:.Tri,scalar:bnaga.F32 },bnaga.Span {})
+    let components = g.f.exprs.list(axes)
+    let view = g.expr(.Compose { ty,components })
+    let q = g.local(g.tri,g.mul(g.sub(p,origin),view))
+    for kind in 0..2 {
+        let cursor = g.local(g.word,g.u(0))
+        let top = g.mark()
+        let k = g.load(cursor)
+        g.break_if(g.ge(g.float(k),g.lane(counts,kind.to_u32())))
+        g.put(cursor,g.add(k,g.u(1)))
+        if kind == 0 {
+            let s = g.read(slot,g.add(k,g.u(5)))
+            let pos = g.load(q)
+            let a = g.away(s,pos)
+            let inside = g.lt(g.w(a),g.r(0.0))
+            let start = g.mark()
+            let x = g.min(g.sub(g.x(pos),g.y(s)),g.sub(g.z(s),g.x(pos)))
+            let deep = g.vec(x,g.sub(g.x(s),g.y(pos)),g.sub(g.w(s),g.z(pos)))
+            let t = g.div(deep,g.max(g.one(.Abs,g.xyz(a)),g.splat(g.r(1e-6))))
+            let d = g.min(g.x(t),g.min(g.y(t),g.z(t)))
+            g.put(q,g.add(pos,g.scale(g.scale(g.xyz(a),d),much)))
+            g.when(inside,start)
+        } else {
+            let root = g.read(slot,g.offset(k,4,13))
+            let prev = root
+            for j in 0..3 {
+                let next = g.read(slot,g.offset(k,4,14+j.to_u32()))
+                let pos = g.load(q)
+                let (a,_) = g.beside(g.xyz(prev),g.xyz(next),g.w(root),pos)
+                g.put(q,g.sub(pos,g.scale(g.scale(g.xyz(a),g.min(g.w(a),g.r(0.0))),much)))
+                prev = next
+            }
+        }
+        g.cycle(top)
+    }
+    g.put(out,g.add(g.mul(view,g.load(q)),origin))
+    g.when(active,begin)
+    g.load(out)
+}
