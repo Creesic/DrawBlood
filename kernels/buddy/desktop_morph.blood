@@ -1,0 +1,11 @@
+namespace kernels
+
+// Buddy mixes the current blink, mouth and face targets into a sparse range.
+// Unchanged records have zero deltas. Reuse the result until the face changes.
+/// @gpu(compute, workgroup: 64)
+pub fn desktop_morph(i: u32, base: [simd<f32, 4>], delta: [simd<f32, 4>],
+                     mut moved: [simd<f32, 4>], count: u32, scale: f32) {
+    if i < count {
+        moved[i] = base[i] + delta[i] * std.simd.f32x4.splat(scale)
+    }
+}

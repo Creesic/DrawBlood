@@ -1,0 +1,78 @@
+namespace kernels
+
+fn dot4(a: simd<f32, 4>, b: simd<f32, 4>) -> f32 {
+    let v = a * b
+    std.simd.f32x4.lane(v, 0u64) + std.simd.f32x4.lane(v, 1u64) +
+        std.simd.f32x4.lane(v, 2u64) + std.simd.f32x4.lane(v, 3u64)
+}
+
+// Signed volume of the linear part of an affine transform.
+fn volume(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>) -> f32 {
+    let a0 = std.simd.f32x4.lane(a, 0u64)
+    let a1 = std.simd.f32x4.lane(a, 1u64)
+    let a2 = std.simd.f32x4.lane(a, 2u64)
+    let b0 = std.simd.f32x4.lane(b, 0u64)
+    let b1 = std.simd.f32x4.lane(b, 1u64)
+    let b2 = std.simd.f32x4.lane(b, 2u64)
+    let c0 = std.simd.f32x4.lane(c, 0u64)
+    let c1 = std.simd.f32x4.lane(c, 1u64)
+    let c2 = std.simd.f32x4.lane(c, 2u64)
+    a0 * (b1 * c2 - b2 * c1) - a1 * (b0 * c2 - b2 * c0) + a2 * (b0 * c1 - b1 * c0)
+}
+
+fn blend(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, w: simd<f32, 4>) -> simd<f32, 4> {
+    a * std.simd.f32x4.splat(std.simd.f32x4.lane(w, 0u64)) +
+    b * std.simd.f32x4.splat(std.simd.f32x4.lane(w, 1u64)) +
+    c * std.simd.f32x4.splat(std.simd.f32x4.lane(w, 2u64)) +
+    d * std.simd.f32x4.splat(std.simd.f32x4.lane(w, 3u64))
+}
+
+// Buddy limits lost joint volume to a factor of 1.7. Three Newton steps
+// suffice for cube roots over that interval, with a midpoint seed.
+fn correct(whole: f32, actual: f32, limit: f32) -> f32 {
+    let safe = if actual > 0.000001f32 { actual } else { 0.000001f32 }
+    let ratio = whole / safe
+    let capped = if ratio > limit { limit } else { ratio }
+    let r = if capped < 1.0f32 { 1.0f32 } else { capped }
+    let a = (2.2f32 + r / 1.21f32) / 3.0f32
+    let b = (2.0f32 * a + r / (a * a)) / 3.0f32
+    (2.0f32 * b + r / (b * b)) / 3.0f32
+}
+
+fn skin_vertex(bind: simd<f32, 4>, pivot: simd<f32, 4>, weights: simd<f32, 4>, limit: f32,
+               ax: simd<f32, 4>, ay: simd<f32, 4>, az: simd<f32, 4>,
+               bx: simd<f32, 4>, by: simd<f32, 4>, bz: simd<f32, 4>,
+               cx: simd<f32, 4>, cy: simd<f32, 4>, cz: simd<f32, 4>,
+               dx: simd<f32, 4>, dy: simd<f32, 4>, dz: simd<f32, 4>) -> simd<f32, 4> {
+    let x = blend(ax, bx, cx, dx, weights)
+    let y = blend(ay, by, cy, dy, weights)
+    let z = blend(az, bz, cz, dz, weights)
+    let volumes = std.simd.f32x4.from_array([volume(ax, ay, az), volume(bx, by, bz), volume(cx, cy, cz), volume(dx, dy, dz)])
+    let sum = dot4(weights, std.simd.f32x4.splat(1.0f32))
+    let factor = correct(dot4(volumes, weights), volume(x, y, z) * sum, limit)
+    let w = std.simd.f32x4.lane(bind, 3u64)
+    let v = if w > 0.0f32 { pivot + (bind - pivot) * std.simd.f32x4.splat(factor) } else { bind }
+    std.simd.f32x4.from_array([dot4(x, v), dot4(y, v), dot4(z, v), w])
+}
+
+// Positions and unnormalized normals alternate in the renderer's buffer.
+/// @gpu(compute, workgroup: 64)
+pub fn desktop_skin(i: u32, src: [simd<f32, 4>], ids: [u32], pose: [simd<f32, 4>],
+                  mut surface: [simd<f32, 4>], count: u32, limit: f32) {
+    if i < count {
+        surface[i] = skin_vertex(src[i * 3u32 + 0u32], src[i * 3u32 + 1u32], src[i * 3u32 + 2u32],
+            limit,
+            pose[ids[i * 12u32 + 0u32] % 582u32],
+            pose[ids[i * 12u32 + 1u32] % 582u32],
+            pose[ids[i * 12u32 + 2u32] % 582u32],
+            pose[ids[i * 12u32 + 3u32] % 582u32],
+            pose[ids[i * 12u32 + 4u32] % 582u32],
+            pose[ids[i * 12u32 + 5u32] % 582u32],
+            pose[ids[i * 12u32 + 6u32] % 582u32],
+            pose[ids[i * 12u32 + 7u32] % 582u32],
+            pose[ids[i * 12u32 + 8u32] % 582u32],
+            pose[ids[i * 12u32 + 9u32] % 582u32],
+            pose[ids[i * 12u32 + 10u32] % 582u32],
+            pose[ids[i * 12u32 + 11u32] % 582u32])
+    }
+}

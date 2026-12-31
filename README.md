@@ -5,6 +5,42 @@ functions into SPIR-V 1.5 for Vulkan 1.2. The Windows suite checks RTX 4090 resu
 references. Metal source generation is covered by the separate hand-built
 Phase 0 test. Neither path uses WGSL.
 
+## Phase 10 · Run Blood mesh shaders in Buddy for Windows
+
+This integration requires a sibling Buddy checkout with the companion
+renderer adapter in `companion/src/render/drawblood.rs`, its `drawblood`
+Cargo feature, and the local VRM and motion assets. They are separate
+from this repository. The launcher uses this workstation's build paths.
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase10.ps1 -Verify
+scanopy run -- pwsh -NoProfile -File .\phase10.ps1 -LaunchOnly
+~~~
+
+Run without switches to build and start the app, or use `-BuildOnly` to
+stage it without launching. Use `-Buddy <path>` to select a checkout.
+The launcher creates a separate profile and stages Buddy's `companion.exe`,
+`avatar.vrm`, the motion model and the shader bundle on G:. Exit via the
+Buddy tray menu. The installed application and settings stay unchanged.
+
+Buddy generates the current bone palette and facial controls from live
+motion. [Morph](kernels/buddy/desktop_morph.blood) adds the expression
+offsets when the face changes. [Skin](kernels/buddy/desktop_skin.blood)
+transforms the mesh with four weights and restores joint volume around
+the elbow and knee pivots. Both run on Buddy's wgpu DirectX 12 device
+using validated SPIR-V. The vertex stage reads the positions and normals
+directly from the compute output. Buddy retains its own soft tissue,
+cloth, lighting, materials and transparent desktop composition.
+
+`BUDDY_DRAWBLOOD_MESH` selects the bundle for a single VRM mesh. The
+launcher sets it only in the child environment. Splat characters have
+a separate renderer. The legacy `BUDDY_BLOOD_GPU` solver uses the same
+buffer slot and cannot be enabled alongside this mesh path.
+
+`-Verify` compares five offscreen renders against Buddy's original mesh
+path and checks every skinned position and normal against the CPU.
+The verification images are in Buddy's Phase 10 output directory.
+
 ## Phase 9 · Animate and skin Buddy on the GPU
 
 ~~~powershell

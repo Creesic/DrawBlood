@@ -1,0 +1,89 @@
+[CmdletBinding()]
+param(
+    [string]$Buddy = (Join-Path (Split-Path $PSScriptRoot) 'buddy'),
+    [switch]$BuildOnly,
+    [switch]$Verify,
+    [switch]$LaunchOnly
+)
+$ErrorActionPreference = 'Stop'
+if (($LaunchOnly -and ($Verify -or $BuildOnly)) -or ($Verify -and $BuildOnly)) {
+    throw 'Choose one of -BuildOnly, -Verify or -LaunchOnly.'
+}
+$Buddy = (Resolve-Path -LiteralPath $Buddy).Path
+if (!(Test-Path -LiteralPath "$Buddy\companion\src\render\drawblood.rs")) {
+    throw 'Buddy needs the live DrawBlood mesh adapter in companion/src/render.'
+}
+if (!$LaunchOnly) {
+    . G:\xr\config\BuildPaths.ps1 -Checkout $PSScriptRoot -Variant phase0 | Out-Null
+    $env:DRAWBLOOD_BGPU = Join-Path $env:XR_WORK_DIR bgpu
+    . G:\xr\config\BuildPaths.ps1 -Checkout $PSScriptRoot -Variant phase2 | Out-Null
+    $env:BLOOD_JOBS = '4'
+    $env:BLOOD_CACHE_DIR = Join-Path $env:XR_WORK_DIR cache
+    $env:LOCALAPPDATA = Join-Path $env:XR_WORK_DIR local
+    $shaders = Join-Path $env:XR_OUT_DIR desktop
+    scanopy run -- python -B "$PSScriptRoot\tools\buddy_desktop.py" $shaders
+    if ($LASTEXITCODE) { throw 'Desktop shader compilation failed.' }
+}
+. G:\xr\config\BuildPaths.ps1 -Checkout $Buddy -Variant phase10 | Out-Null
+Set-Location -LiteralPath $Buddy
+$out = $env:XR_OUT_DIR
+if (!$LaunchOnly) {
+    $env:CMAKE = 'C:\Users\Tera\bin\cmake-throttled.cmd'
+    $env:CMAKE_BUILD_PARALLEL_LEVEL = '7'
+    $env:CL_MPCount = '4'
+    $env:MSBUILDDISABLENODEREUSE = '1'
+    $process = Get-Process -Id $PID
+    $affinity = $process.ProcessorAffinity
+    $priority = $process.PriorityClass
+    try {
+        $process.ProcessorAffinity = [IntPtr][int64]0xFFF00000L
+        $process.PriorityClass = 'BelowNormal'
+        scanopy run -- cargo build --release --locked -j 5 -p companion --features drawblood --bin companion
+        if ($LASTEXITCODE) { throw 'Companion release build failed.' }
+        if ($Verify) {
+            $env:BUDDY_DRAWBLOOD_MESH = $shaders
+            $env:BUDDY_MESH_REPORT = $out
+            scanopy run -- cargo test --release --locked -j 5 -p companion --features drawblood --lib render::drawblood::live_mesh_matches_buddy -- --ignored --exact --nocapture
+            if ($LASTEXITCODE) { throw 'Buddy mesh comparison failed.' }
+        }
+    } finally {
+        $process.ProcessorAffinity = $affinity
+        $process.PriorityClass = $priority
+    }
+    $app = Join-Path $out ('desktop-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path "$app\assets\model","$app\shaders" | Out-Null
+    Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR\release\companion.exe" -Destination $app
+    foreach ($file in 'desktop.json','desktop_morph.spv','desktop_skin.spv') {
+        Copy-Item -LiteralPath "$shaders\$file" -Destination "$app\shaders"
+    }
+    # Stage just the mesh used in Phase 9. A splat file would take precedence.
+    foreach ($file in 'avatar.vrm','icon.png','flesh.dll') {
+        Copy-Item -LiteralPath "assets\$file" -Destination "$app\assets"
+    }
+    Copy-Item -LiteralPath assets\moves -Destination "$app\assets" -Recurse
+    foreach ($file in 'mmm_v6_soma_fp32.onnx','onnxruntime.dll','sprong.pack','staystill.pack','walk.json') {
+        Copy-Item -LiteralPath "assets\model\$file" -Destination "$app\assets\model"
+    }
+    Split-Path $app -Leaf | Set-Content -LiteralPath "$out\current.txt"
+} else {
+    $name = Get-Content -LiteralPath "$out\current.txt" -First 1
+    if ($name -notmatch '^desktop-[0-9a-f]{32}$') { throw 'Invalid desktop build.' }
+    $app = Join-Path $out $name
+}
+Write-Output "Buddy desktop build: $app"
+if ($BuildOnly -or $Verify) { return }
+# Keep the app's mutex, settings and character data independent of installed Buddy.
+$env:LOCALAPPDATA = Join-Path $env:XR_WORK_DIR profile
+$settings = Join-Path $env:LOCALAPPDATA Buddy
+New-Item -ItemType Directory -Force -Path $settings | Out-Null
+if (!(Test-Path -LiteralPath "$settings\settings.json")) {
+    @{tall=500; flesh=$true; notices=$false; screen_light=$false; company='Never'; move_aside='Off'} |
+        ConvertTo-Json | Set-Content -LiteralPath "$settings\settings.json"
+}
+$env:BUDDY_DRAWBLOOD_MESH = Join-Path $app shaders
+$env:BUDDY_BLOOD_GPU = $null
+$env:BUDDY_TRIAL = $null
+$log = Join-Path $app ('desktop-' + (Get-Date -Format yyyyMMdd-HHmmss-fff))
+$child = Start-Process -FilePath (Get-Command scanopy.exe).Source -WorkingDirectory $app -ArgumentList @('run','--',"$app\companion.exe") -WindowStyle Hidden -RedirectStandardError "$log.log" -RedirectStandardOutput "$log.txt" -PassThru
+Write-Output "Buddy desktop log: $log.log"
+Write-Output "Launcher PID: $($child.Id)"
