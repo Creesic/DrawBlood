@@ -1,0 +1,21 @@
+namespace drawblood
+
+fn add_stage(mut m:bnaga.Module, move name:str, width:u32, move function:bnaga.Function) {
+    m.entry_points.push(bnaga.EntryPoint {
+        name,stage:.Compute,function,
+        workgroup_size:bnaga.WorkgroupSize { x:width,y:1,z:1 },
+        early_depth_test:.None,workgroup_overrides:.None,mesh_info:.None,
+        task_payload:.None,incoming_ray_payload:.None,
+    })
+}
+
+fn emit_surface(m:bnaga.Module) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let info = try {
+        bnaga.validate(m,bnaga.ValidationOptions {
+            flags:bnaga.CHECK_ALL, capabilities:0,
+            subgroup_stages:.Some(0), subgroup_operations:.Some(0),
+            cooperative_matrices:.Some([]), overrides_resolved:true,
+        })?
+    } catch { e => return refuse(std.text.join(e.chain,": ")) }
+    write_spirv(m,info,"surface",.None)
+}

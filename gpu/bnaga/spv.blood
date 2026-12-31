@@ -1,6 +1,15 @@
 namespace drawblood
 
 fn emit(m: bnaga.Module, info: bnaga.ModuleInfo) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let name = m.entry_points[0].name
+    let entry = bnaga.EntryPointName { stage: m.entry_points[0].stage, name: name.clone() }
+    write_spirv(m,info,name,.Some(entry))
+}
+
+// A set of kernels that share structures and helper calls can also be loaded
+// as one wgpu module. Pass None to retain every validated entry point.
+fn write_spirv(m: bnaga.Module, info: bnaga.ModuleInfo, name: str,
+               entry: Option<bnaga.EntryPointName>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let o = bnaga.spv.Options {
         minor: 5, flags: 0, fake_missing_bindings: false, bindings: [],
         capabilities: .Some([1]), bounds: bounds(), zero_initialize: .None,
@@ -15,9 +24,7 @@ fn emit(m: bnaga.Module, info: bnaga.ModuleInfo) -> u8 needs { std.sys.Stdio, st
             from: slot, to: bnaga.spv.BindingTarget { descriptor_set: slot.group, binding: slot.binding },
         })
     }
-    let name = m.entry_points[0].name
-    let entry = bnaga.EntryPointName { stage: m.entry_points[0].stage, name: name.clone() }
-    let words = try { bnaga.spv.write(m, info, move o, .Some(entry))? }
+    let words = try { bnaga.spv.write(m, info, move o, entry)? }
         catch { e => return refuse(e.text()) }
     let bytes = Vec.with_capacity<u8>(words.len() * 4)
     for w in words { bytes.push_u32_le(w) }

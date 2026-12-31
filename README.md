@@ -5,6 +5,56 @@ functions into SPIR-V 1.5 for Vulkan 1.2. The Windows suite checks RTX 4090 resu
 references. Metal source generation is covered by the separate hand-built
 Phase 0 test. Neither path uses WGSL.
 
+## Phase 14 · Run the desktop renderer and physics entirely on Blood
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase14.ps1 -Verify
+scanopy run -- pwsh -NoProfile -File .\phase14.ps1 -LaunchOnly
+~~~
+
+This Windows launcher uses the same two checkouts and local assets as
+Phase 13. It stages Phalia in a separate profile by default. Add `-Mesh`
+to both commands for the VRM profile. With no switches it builds and
+opens Buddy. Exit through the tray menu.
+
+The desktop binary is built with `--no-default-features --features drawblood`.
+The launcher checks that wgpu accepts SPIR-V and has no application WGSL
+feature. The regular build retains the reference shaders. The comparison
+tests run in a separate test binary with those references enabled.
+The strict desktop uses direct draws and dispatches, avoiding wgpu's
+internal indirect-argument validation shaders. The surface build checks
+for indirect calls before allowing that configuration. The optional
+Caramel GPU voice backend requires the regular build.
+
+The local Buddy adapter loads the Blood scene pipelines even when a
+splat character is selected. The full bundle contains 36 entry points
+in 26 SPIR-V modules. The active avatar determines which passes run.
+
+| Stage | Entries |
+| --- | ---: |
+| VRM morphing and skinning | 2 |
+| Mesh materials and scene geometry | 4 |
+| Gaussian splats | 7 |
+| Flesh Field | 12 |
+| Adaptive surface, contact and refinement | 11 |
+
+Buddy's `tools/surface_blood` holds the typed Blood source for the
+adaptive solver. `tools/buddy_surface.py` builds it with the WGSL
+tripwires, checks all 11 workgroup widths and per-entry resource
+bindings, and writes one shared module plus `surface.json`. The desktop
+checks the digest and layout before creating pipelines. This port uses
+the default 0.00727 relative sample spacing, 2,048 workers and eight
+skin substeps. Other experimental integrators and schedules require
+separate validation.
+
+The full verification run compares two independent simulations and
+renderers for the splat tissue and contact frames, checks the mesh
+frames, and runs the walk-to-seat regression. The launcher prints the
+paths to `splats-report.json`, `tissue.json` and the desktop build.
+In Phalia's log check for the Blood-only startup line, the selected
+DX12 adapter, all 11 surface passes, 12 field stages with no overrides,
+and increasing splat and tissue counters with `soft=true`.
+
 ## Phase 13 · Render Gaussian splats in Buddy for Windows
 
 ~~~powershell

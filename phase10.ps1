@@ -6,10 +6,13 @@ param(
     [switch]$LaunchOnly,
     [switch]$Tissue,
     [switch]$Graphics,
-    [switch]$Splats
+    [switch]$Splats,
+    [switch]$BloodOnly
 )
 $ErrorActionPreference = 'Stop'
-if ($Graphics -and $Splats) { throw 'Choose one desktop renderer.' }
+if ($Graphics -and $Splats -and !$BloodOnly) { throw 'Choose one desktop renderer.' }
+if ($BloodOnly) { $Graphics = $true }
+$env:BUDDY_DRAWBLOOD_SURFACE = if ($BloodOnly) { '1' } else { $null }
 if ($Graphics -or $Splats) { $Tissue = $true }
 $env:BUDDY_DRAWBLOOD_SPLATS = $null
 $env:BUDDY_DRAWBLOOD_MESH = $null
@@ -28,7 +31,7 @@ if (!$LaunchOnly) {
     $env:BLOOD_JOBS = '4'
     $env:BLOOD_CACHE_DIR = Join-Path $env:XR_WORK_DIR cache
     $env:LOCALAPPDATA = Join-Path $env:XR_WORK_DIR local
-    if (!$Splats) {
+    if (!$Splats -or $BloodOnly) {
         $shaders = Join-Path $env:XR_OUT_DIR desktop
         scanopy run -- python -B "$PSScriptRoot\tools\buddy_desktop.py" $shaders
         if ($LASTEXITCODE) { throw 'Desktop shader compilation failed.' }
@@ -40,7 +43,8 @@ if ($Tissue) {
     # Share the release dependencies with the same checkout's mesh build.
     # Keep model files, shader staging, logs and settings separate.
     $target = $env:CARGO_TARGET_DIR
-    $variant = if ($Splats) { 'phase13' } elseif ($Graphics) { 'phase12' } else { 'phase11' }
+    $variant = if ($BloodOnly -and $Splats) { 'phase14' } elseif ($BloodOnly) { 'phase14-mesh' }
+               elseif ($Splats) { 'phase13' } elseif ($Graphics) { 'phase12' } else { 'phase11' }
     . G:\xr\config\BuildPaths.ps1 -Checkout $Buddy -Variant $variant | Out-Null
     $env:CARGO_TARGET_DIR = $target
     $env:DRAWBLOOD_ROOT = $PSScriptRoot
@@ -75,15 +79,11 @@ if (!$LaunchOnly) {
             scanopy run -- python -B .\tools\drawblood\build.py --integrator original
             if ($LASTEXITCODE) { throw 'Blood tissue compilation or validation failed.' }
         }
-        if ($Splats) {
-            if (!(Select-String -LiteralPath .\companion\src\layer.rs -Pattern 'BUDDY_DRAWBLOOD_SPLATS' -Quiet)) {
-                throw 'Buddy needs the Phase 13 desktop splat adapter.'
-            }
-            scanopy run -- python -B "$PSScriptRoot\tools\buddy_splats.py" $Buddy
-            if ($LASTEXITCODE) { throw 'Blood splat compilation or validation failed.' }
-            $shaders = $out
-            $meshFiles = 'splats.json','place.spv','disc.spv','deep.spv','share.spv','all.spv','light.spv','shrink.spv'
-        } elseif ($Graphics) {
+        if ($BloodOnly) {
+            scanopy run -- python -B "$PSScriptRoot\tools\buddy_surface.py" $Buddy
+            if ($LASTEXITCODE) { throw 'Blood adaptive surface compilation or validation failed.' }
+        }
+        if ($Graphics) {
             if (!(Select-String -LiteralPath .\companion\src\render\drawblood.rs -Pattern 'BUDDY_DRAWBLOOD_GRAPHICS' -Quiet)) {
                 throw 'Buddy needs the Phase 12 desktop graphics adapter.'
             }
@@ -95,7 +95,27 @@ if (!$LaunchOnly) {
             $shaders = $out
             $meshFiles += 'graphics.json','body.spv','skin.spv','block.spv','plain.spv'
         }
-        scanopy run -- cargo build --release --locked -j 5 -p companion --features drawblood --bin companion
+        if ($Splats) {
+            if (!(Select-String -LiteralPath .\companion\src\layer.rs -Pattern 'BUDDY_DRAWBLOOD_SPLATS' -Quiet)) {
+                throw 'Buddy needs the Phase 13 desktop splat adapter.'
+            }
+            scanopy run -- python -B "$PSScriptRoot\tools\buddy_splats.py" $Buddy
+            if ($LASTEXITCODE) { throw 'Blood splat compilation or validation failed.' }
+            $shaders = $out
+            if (!$Graphics) { $meshFiles = @() }
+            $meshFiles += 'splats.json','place.spv','disc.spv','deep.spv','share.spv','all.spv','light.spv','shrink.spv'
+        }
+        $flags = @()
+        if ($BloodOnly) {
+            $meshFiles += 'surface.json','surface.spv'
+            $flags += '--no-default-features'
+            $features = scanopy run -- cargo tree --locked -p companion @flags --features drawblood -e features -i wgpu
+            if ($LASTEXITCODE -or $features -match 'wgpu feature "wgsl"' -or !($features -match 'wgpu feature "spirv"')) {
+                throw 'Expected SPIR-V input with WGSL disabled in the application.'
+            }
+            $features | Set-Content -LiteralPath "$out\wgpu-features.txt"
+        }
+        scanopy run -- cargo build --release --locked -j 5 -p companion @flags --features drawblood --bin companion
         if ($LASTEXITCODE) { throw 'Companion release build failed.' }
         if ($Verify -and $Splats) {
             $report = Join-Path $out ('verify-' + [guid]::NewGuid().ToString('N'))
@@ -107,7 +127,12 @@ if (!$LaunchOnly) {
                 throw "Buddy splat comparison failed or did not run. Check $report"
             }
             Write-Output "Splat comparison: $report\splats-report.json"
-        } elseif ($Verify) {
+            if ($BloodOnly -and !(Test-Path -LiteralPath "$report\splats-contact.png")) {
+                throw 'Missing independent Blood surface comparison.'
+            }
+        }
+        if ($Verify -and (!$Splats -or $BloodOnly)) {
+            $env:BUDDY_DRAWBLOOD_SPLATS = $null
             $env:BUDDY_DRAWBLOOD_MESH = $shaders
             if ($Tissue) {
                 $report = Join-Path $out ('verify-' + [guid]::NewGuid().ToString('N'))
@@ -171,7 +196,7 @@ if (!(Test-Path -LiteralPath "$settings\settings.json")) {
 }
 $bundle = Join-Path $app shaders
 if ($Splats) { $env:BUDDY_DRAWBLOOD_SPLATS = $bundle }
-else { $env:BUDDY_DRAWBLOOD_MESH = $bundle }
+if (!$Splats -or $BloodOnly) { $env:BUDDY_DRAWBLOOD_MESH = $bundle }
 if ($Tissue) { $env:BUDDY_DRAWBLOOD = $bundle }
 $env:BUDDY_BLOOD_GPU = $null
 $env:BUDDY_TRIAL = $null
