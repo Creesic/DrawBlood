@@ -1,0 +1,116 @@
+namespace drawblood
+
+fn loc(slot:u32, varying:bool) -> bnaga.Binding {
+    .Location { location:slot, blend_src:.None, per_primitive:false,
+        interpolation:if varying { .Some(.Perspective) } else { .None },
+        sampling:if varying { .Some(.Center) } else { .None } }
+}
+
+fn G.arg(mut g:G, ty:bnaga.TypeId, binding:bnaga.Binding) -> bnaga.ExprId {
+    let ix = g.f.arguments.len().to_u32()
+    g.f.arguments.push(bnaga.FunctionArgument { name:.None, ty, binding:.Some(binding) })
+    g.f.exprs.push(.FunctionArgument(ix),bnaga.Span {})
+}
+
+// The app exposes storage and uniforms in aligned 16-byte rows.
+fn G.rows(mut g:G, move name:str, group:u32, binding:u32, count:u32) {
+    let size:bnaga.ArraySize = if count == 0 { .Dynamic } else { .Constant(count) }
+    let space:bnaga.AddressSpace = if count == 0 { .Storage { access:bnaga.ACCESS_LOAD } } else { .Uniform }
+    let ty = g.m.types.insert(.None,.Array { base:g.quad,size,stride:16 },bnaga.Span {})
+    g.buf.push(bind_buffer(mut g.m,mut g.f,move name,ty,space,group,binding))
+}
+fn G.uv_type(mut g:G) -> bnaga.TypeId {
+    g.m.types.insert(.None,.Vector { size:.Bi,scalar:bnaga.F32 },bnaga.Span {})
+}
+fn G.matrix(mut g:G, cols:Vec<bnaga.ExprId>) -> bnaga.ExprId {
+    let ty = g.m.types.insert(.None,.Matrix { columns:.Quad,rows:.Quad,scalar:bnaga.F32 },bnaga.Span {})
+    let components = g.f.exprs.list(cols)
+    g.expr(.Compose { ty,components })
+}
+fn G.frame(mut g:G, k:u32) -> bnaga.ExprId { g.read(0,g.u(k)) }
+
+fn G.vertex_out(mut g:G, p:bnaga.ExprId, n:bnaga.ExprId, uv:bnaga.ExprId, color:bnaga.ExprId) {
+    let view = g.matrix([g.frame(0),g.frame(1),g.frame(2),g.frame(3)])
+    let clip = g.mul(view,g.pack(p,g.r(1.0)))
+    let pair = g.uv_type()
+    let start = g.m.types.members.len().to_u32()
+    g.m.types.members.push(bnaga.StructMember { name:.Some("clip"),ty:g.quad,binding:.Some(.BuiltIn(.Position { invariant:false })),offset:0 })
+    g.m.types.members.push(bnaga.StructMember { name:.Some("normal"),ty:g.tri,binding:.Some(loc(0,true)),offset:16 })
+    g.m.types.members.push(bnaga.StructMember { name:.Some("uv"),ty:pair,binding:.Some(loc(1,true)),offset:32 })
+    g.m.types.members.push(bnaga.StructMember { name:.Some("color"),ty:g.tri,binding:.Some(loc(2,true)),offset:48 })
+    let ty = g.m.types.insert(.Some("V"),.Struct { members:bnaga.Run { start,len:4 },span:64 },bnaga.Span {})
+    g.f.result = .Some(bnaga.FunctionResult { ty,binding:.None })
+    let components = g.f.exprs.list([clip,n,uv,color])
+    let result = g.expr(.Compose { ty,components })
+    g.code.push(.Return { value:.Some(result) })
+}
+
+fn G.pixel(mut g:G, color:bnaga.ExprId, alpha:bnaga.ExprId) {
+    g.f.result = .Some(bnaga.FunctionResult { ty:g.quad,binding:.Some(loc(0,false)) })
+    let result = g.pack(color,alpha)
+    g.code.push(.Return { value:.Some(result) })
+}
+fn G.rgb(mut g:G, r:f32, b:f32, c:f32) -> bnaga.ExprId { g.vec(g.r(r),g.r(b),g.r(c)) }
+fn G.light(mut g:G, n:bnaga.ExprId) -> bnaga.ExprId { g.dot(n,g.rgb(0.35,0.62,0.70)) }
+
+fn G.sign_bit(mut g:G, bits:bnaga.ExprId, k:bnaga.ExprId) -> bnaga.ExprId {
+    g.pick(g.has(g.shr(bits,k),1),g.r(1.0),g.r(-1.0))
+}
+fn G.box_vertex(mut g:G) {
+    g.rows("blocks",0,2,0)
+    let which = g.arg(g.word,.BuiltIn(.InstanceIndex))
+    let i = g.arg(g.word,.BuiltIn(.VertexIndex))
+    let axis = g.div(i,g.u(12))
+    let k = g.modulo(i,g.u(6))
+    let u = g.sign_bit(g.u(26),k)
+    let w = g.sign_bit(g.u(52),k)
+    let s = g.sign_bit(g.div(i,g.u(6)),g.u(0))
+    let y = g.eq(axis,g.u(1))
+    let z = g.eq(axis,g.u(2))
+    let p = g.pick(y,g.vec(w,s,u),g.pick(z,g.vec(u,w,s),g.vec(s,u,w)))
+    let zero = g.r(0.0)
+    let n = g.pick(y,g.vec(zero,s,zero),g.pick(z,g.vec(zero,zero,s),g.vec(s,zero,zero)))
+    let centre = g.xyz(g.read(1,g.offset(which,3,0)))
+    let half = g.xyz(g.read(1,g.offset(which,3,1)))
+    let color = g.xyz(g.read(1,g.offset(which,3,2)))
+    let pair = g.uv_type()
+    let uv = g.f.exprs.push(.ZeroValue(pair),bnaga.Span {})
+    g.vertex_out(g.add(centre,g.mul(p,half)),n,uv,color)
+}
+fn G.plain(mut g:G) {
+    let n = g.arg(g.tri,loc(0,true))
+    let color = g.arg(g.tri,loc(2,true))
+    g.pixel(g.scale(color,g.add(g.r(0.72),g.mul(g.r(0.28),g.light(n)))),g.r(1.0))
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    for name in ["block","plain","skin","body"] {
+        let m = bnaga.Module {}
+        let s = bnaga.Span {}
+        let real = m.types.insert(.None,.Scalar(bnaga.F32),s)
+        let word = m.types.insert(.None,.Scalar(bnaga.U32),s)
+        let tri = m.types.insert(.None,.Vector { size:.Tri,scalar:bnaga.F32 },s)
+        let quad = m.types.insert(.None,.Vector { size:.Quad,scalar:bnaga.F32 },s)
+        let g = G { m,real,word,tri,quad }
+        if name != "plain" { g.rows("frame",0,0,27) }
+        if name == "block" { g.box_vertex() }
+        else if name == "plain" { g.plain() }
+        else if name == "skin" { g.skin() }
+        else { g.body() }
+
+        let root = g.take(0)
+        g.f.body.root = root
+        let vertex = name == "block" || name == "body"
+        g.m.entry_points.push(bnaga.EntryPoint {
+            name:name.clone(),stage:if vertex { .Vertex } else { .Fragment },function:g.f,
+            workgroup_size:bnaga.WorkgroupSize { x:0,y:0,z:0 },
+            early_depth_test:.None,workgroup_overrides:.None,mesh_info:.None,
+            task_payload:.None,incoming_ray_payload:.None,
+        })
+        let uses:Vec<u8> = []
+        for _ in 0..g.m.globals.len() { uses.push(bnaga.USE_READ) }
+        let status = validate_and_emit(g.m,uses)
+        if status != 0 { return status }
+    }
+    0
+}

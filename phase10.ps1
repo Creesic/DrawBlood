@@ -4,9 +4,12 @@ param(
     [switch]$BuildOnly,
     [switch]$Verify,
     [switch]$LaunchOnly,
-    [switch]$Tissue
+    [switch]$Tissue,
+    [switch]$Graphics
 )
 $ErrorActionPreference = 'Stop'
+if ($Graphics) { $Tissue = $true }
+$env:BUDDY_DRAWBLOOD_GRAPHICS = if ($Graphics) { '1' } else { $null }
 if (($LaunchOnly -and ($Verify -or $BuildOnly)) -or ($Verify -and $BuildOnly)) {
     throw 'Choose one of -BuildOnly, -Verify or -LaunchOnly.'
 }
@@ -31,7 +34,8 @@ if ($Tissue) {
     # Share the release dependencies with the same checkout's mesh build.
     # Keep model files, shader staging, logs and settings separate.
     $target = $env:CARGO_TARGET_DIR
-    . G:\xr\config\BuildPaths.ps1 -Checkout $Buddy -Variant phase11 | Out-Null
+    $variant = if ($Graphics) { 'phase12' } else { 'phase11' }
+    . G:\xr\config\BuildPaths.ps1 -Checkout $Buddy -Variant $variant | Out-Null
     $env:CARGO_TARGET_DIR = $target
     $env:DRAWBLOOD_ROOT = $PSScriptRoot
     $env:BLOOD_CACHE_DIR = Join-Path $env:XR_WORK_DIR cache
@@ -49,6 +53,7 @@ if ($Tissue) {
     $env:BUDDY_DRAWBLOOD = $null
 }
 $out = $env:XR_OUT_DIR
+$meshFiles = 'desktop.json','desktop_morph.spv','desktop_skin.spv'
 if (!$LaunchOnly) {
     $env:CMAKE = 'C:\Users\Tera\bin\cmake-throttled.cmd'
     $env:CMAKE_BUILD_PARALLEL_LEVEL = '7'
@@ -64,16 +69,33 @@ if (!$LaunchOnly) {
             scanopy run -- python -B .\tools\drawblood\build.py --integrator original
             if ($LASTEXITCODE) { throw 'Blood tissue compilation or validation failed.' }
         }
+        if ($Graphics) {
+            if (!(Select-String -LiteralPath .\companion\src\render\drawblood.rs -Pattern 'BUDDY_DRAWBLOOD_GRAPHICS' -Quiet)) {
+                throw 'Buddy needs the Phase 12 desktop graphics adapter.'
+            }
+            scanopy run -- python -B "$PSScriptRoot\tools\buddy_graphics.py" $Buddy
+            if ($LASTEXITCODE) { throw 'Blood graphics compilation or validation failed.' }
+            foreach ($file in $meshFiles) {
+                Copy-Item -LiteralPath "$shaders\$file" -Destination $out
+            }
+            $shaders = $out
+            $meshFiles += 'graphics.json','body.spv','skin.spv','block.spv','plain.spv'
+        }
         scanopy run -- cargo build --release --locked -j 5 -p companion --features drawblood --bin companion
         if ($LASTEXITCODE) { throw 'Companion release build failed.' }
         if ($Verify) {
             $env:BUDDY_DRAWBLOOD_MESH = $shaders
-            $env:BUDDY_MESH_REPORT = $out
-            scanopy run -- cargo test --release --locked -j 5 -p companion --features drawblood --lib render::drawblood::live_mesh_matches_buddy -- --ignored --exact --nocapture
-            if ($LASTEXITCODE) { throw 'Buddy mesh comparison failed.' }
             if ($Tissue) {
                 $report = Join-Path $out ('verify-' + [guid]::NewGuid().ToString('N'))
                 New-Item -ItemType Directory -Path $report | Out-Null
+            }
+            $env:BUDDY_MESH_REPORT = if ($Graphics) { $report } else { $out }
+            scanopy run -- cargo test --release --locked -j 5 -p companion --features drawblood --lib render::drawblood::live_mesh_matches_buddy -- --ignored --exact --nocapture
+            if ($LASTEXITCODE) { throw 'Buddy mesh comparison failed.' }
+            if ($Graphics -and !(Test-Path -LiteralPath "$report\mesh-4.png")) {
+                throw 'Missing Buddy graphics comparison output.'
+            }
+            if ($Tissue) {
                 $env:BUDDY_MESH_REPORT = $report
                 scanopy run -- cargo test --release --locked -j 5 -p companion --features drawblood --lib flesh::tests::desktop_blood_tissue -- --ignored --exact --nocapture
                 if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$report\tissue.json")) {
@@ -89,7 +111,7 @@ if (!$LaunchOnly) {
     $app = Join-Path $out ('desktop-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path "$app\assets\model","$app\shaders" | Out-Null
     Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR\release\companion.exe" -Destination $app
-    foreach ($file in 'desktop.json','desktop_morph.spv','desktop_skin.spv') {
+    foreach ($file in $meshFiles) {
         Copy-Item -LiteralPath "$shaders\$file" -Destination "$app\shaders"
     }
     if ($Tissue) {

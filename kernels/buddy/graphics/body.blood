@@ -1,0 +1,173 @@
+namespace drawblood
+
+// A joint transforms both the bind position and pivot. Preserve volume as
+// Buddy does when only the non-swinging joints contribute to the tissue.
+fn G.borne(mut g:G, slot:u64, joints:bnaga.ExprId, weights:bnaga.ExprId,
+           at:bnaga.ExprId, normal:bnaga.ExprId, pivot:bnaga.ExprId) -> (bnaga.ExprId,bnaga.ExprId) {
+    let columns:Vec<bnaga.ExprId> = []
+    let det:Vec<bnaga.ExprId> = []
+    for k in 0..4 {
+        let index = g.lane(joints,k.to_u32())
+        let joint:Vec<bnaga.ExprId> = []
+        let w = g.expr(.Splat { size:.Quad,value:g.lane(weights,k.to_u32()) })
+        for j in 0..4 {
+            let v = g.read(slot,g.offset(index,4,j.to_u32()))
+            joint.push(v)
+            let term = g.mul(v,w)
+            if k == 0 { columns.push(term) }
+            else { columns[j] = g.add(columns[j],term) }
+        }
+        det.push(g.one(.Determinant,g.matrix(joint)))
+    }
+    let m = g.matrix(columns)
+    let components = g.f.exprs.list(det)
+    let whole = g.dot(weights,g.expr(.Compose { ty:g.quad,components }))
+    let ratio = g.div(whole,g.max(g.one(.Determinant,m),g.r(1e-6)))
+    let expand = g.two(.Pow,g.three(.Clamp,ratio,g.r(1.0),g.r(1.7)),g.r(1.0/3.0))
+    let centre = g.xyz(g.mul(m,g.pack(pivot,g.r(1.0))))
+    let pos = g.xyz(g.mul(m,g.pack(at,g.r(1.0))))
+    (g.add(centre,g.scale(g.sub(pos,centre),expand)),g.xyz(g.mul(m,g.pack(normal,g.r(0.0)))))
+}
+
+fn G.clear_contact(mut g:G, p:bnaga.ExprId, much:bnaga.ExprId) -> bnaga.ExprId {
+    let counts = g.read(3,g.u(4))
+    let out = g.local(g.tri,p)
+    let active = g.gt(g.add(g.x(counts),g.y(counts)),g.r(0.0))
+    let begin = g.mark()
+    let origin = g.xyz(g.read(3,g.u(3)))
+    let axes:Vec<bnaga.ExprId> = []
+    for j in 0..3 { axes.push(g.xyz(g.read(3,g.u(j.to_u32())))) }
+    let ty = g.m.types.insert(.None,.Matrix { columns:.Tri,rows:.Tri,scalar:bnaga.F32 },bnaga.Span {})
+    let components = g.f.exprs.list(axes)
+    let view = g.expr(.Compose { ty,components })
+    let q = g.local(g.tri,g.mul(g.sub(p,origin),view))
+    for kind in 0..2 {
+        let cursor = g.local(g.word,g.u(0))
+        let top = g.mark()
+        let k = g.load(cursor)
+        g.break_if(g.ge(g.float(k),g.lane(counts,kind.to_u32())))
+        g.put(cursor,g.add(k,g.u(1)))
+        if kind == 0 {
+            let s = g.read(3,g.add(k,g.u(5)))
+            let pos = g.load(q)
+            let a = g.away(s,pos)
+            let inside = g.lt(g.w(a),g.r(0.0))
+            let start = g.mark()
+            let x = g.min(g.sub(g.x(pos),g.y(s)),g.sub(g.z(s),g.x(pos)))
+            let deep = g.vec(x,g.sub(g.x(s),g.y(pos)),g.sub(g.w(s),g.z(pos)))
+            let t = g.div(deep,g.max(g.one(.Abs,g.xyz(a)),g.splat(g.r(1e-6))))
+            let d = g.min(g.x(t),g.min(g.y(t),g.z(t)))
+            g.put(q,g.add(pos,g.scale(g.scale(g.xyz(a),d),much)))
+            g.when(inside,start)
+        } else {
+            let root = g.read(3,g.offset(k,4,13))
+            let prev = root
+            for j in 0..3 {
+                let next = g.read(3,g.offset(k,4,14+j.to_u32()))
+                let pos = g.load(q)
+                let (a,_) = g.beside(g.xyz(prev),g.xyz(next),g.w(root),pos)
+                g.put(q,g.sub(pos,g.scale(g.scale(g.xyz(a),g.min(g.w(a),g.r(0.0))),much)))
+                prev = next
+            }
+        }
+        g.cycle(top)
+    }
+    g.put(out,g.add(g.mul(view,g.load(q)),origin))
+    g.when(active,begin)
+    g.load(out)
+}
+
+fn G.deform(mut g:G, p:bnaga.ExprId, n:bnaga.ExprId, soft:bnaga.ExprId,
+            joints:bnaga.ExprId, firm:bnaga.ExprId, at:bnaga.ExprId, normal:bnaga.ExprId, pivot:bnaga.ExprId) {
+    let active = g.both(g.eq(g.w(g.frame(4)),g.r(3.0)),g.ne(g.z(soft),g.u(0)))
+    let start = g.mark()
+    let points:Vec<bnaga.ExprId> = [g.mask(g.x(soft),g.u(65535)),g.shr(g.x(soft),g.u(16)),
+        g.mask(g.y(soft),g.u(65535)),g.shr(g.y(soft),g.u(16))]
+    let w = g.one(.Unpack4x8unorm,g.z(soft))
+    let ones = g.expr(.Splat { size:.Quad,value:g.r(1.0) })
+    let much = g.dot(w,ones)
+    let total = g.max(g.dot(firm,ones),g.r(1e-6))
+    let own = g.div(firm,g.expr(.Splat { size:.Quad,value:total }))
+    let (bare,bn) = g.borne(1,joints,own,at,normal,pivot)
+    let (still,sn) = g.borne(4,joints,own,at,normal,pivot)
+    let dp:Vec<bnaga.ExprId> = []
+    let dn:Vec<bnaga.ExprId> = []
+    for j in 0..3 {
+        let row = g.expr(.Splat { size:.Quad,value:g.r(0.0) })
+        for k in 0..4 {
+            let col = g.read(2,g.offset(points[k],3,j.to_u32()))
+            row = g.add(row,g.mul(col,g.expr(.Splat { size:.Quad,value:g.lane(w,k.to_u32()) })))
+        }
+        dp.push(g.dot(g.pack(still,g.r(1.0)),row))
+        dn.push(g.dot(g.pack(sn,g.r(0.0)),row))
+    }
+    let pos = g.add(g.load(p),g.scale(g.sub(still,bare),much))
+    g.put(p,g.clear_contact(g.add(pos,g.vec(dp[0],dp[1],dp[2])),much))
+    let delta = g.add(g.scale(g.sub(sn,bn),much),g.vec(dn[0],dn[1],dn[2]))
+    g.put(n,g.add(g.load(n),delta))
+    g.when(active,start)
+}
+
+fn G.fabric(mut g:G, p:bnaga.ExprId, n:bnaga.ExprId, fabric:bnaga.ExprId, much:bnaga.ExprId) {
+    let pinch = g.frame(25)
+    let match_id = g.both(g.ne(fabric,g.u(0)),g.eq(fabric,g.bits(g.w(pinch))))
+    let mark = g.mark()
+    let centre = g.frame(24)
+    let by = g.xyz(pinch)
+    let d = g.sub(g.load(p),g.xyz(centre))
+    let w = g.max(g.less1(g.mul(g.dot(d,d),g.w(centre))),g.r(0.0))
+    let grad = g.scale(d,g.mul(g.mul(g.r(-4.0),w),g.w(centre)))
+    g.put(p,g.add(g.load(p),g.scale(by,g.sq(w))))
+    let norm = g.load(n)
+    g.put(n,g.sub(g.scale(norm,g.add(g.r(1.0),g.dot(grad,by))),g.scale(grad,g.dot(norm,by))))
+    g.when(match_id,mark)
+
+    for k in 0..4 {
+        let s = g.frame(5+k.to_u32())
+        let pos = g.load(p)
+        let up = g.sub(g.y(pos),g.z(s))
+        let dist = g.max(up,g.z(pos))
+        let within = g.both(g.gt(g.x(pos),g.x(s)),g.lt(g.x(pos),g.y(s)))
+        let touch = g.both(within,g.both(g.ne(g.w(s),g.r(0.0)),g.lt(dist,g.r(0.02))))
+        let start = g.mark()
+        let eased = g.one(.Exp,g.div(g.sub(dist,g.r(0.02)),g.r(0.018)))
+        let step = g.mul(g.sub(g.add(g.r(0.002),g.mul(g.r(0.018),eased)),dist),much)
+        let zero = g.r(0.0)
+        let shift = g.pick(g.gt(up,g.z(pos)),g.vec(zero,step,zero),g.vec(zero,zero,step))
+        g.put(p,g.add(pos,shift))
+        g.when(touch,start)
+    }
+}
+
+// Desktop mesh mode binds one VRM and the solved position/normal pair
+// produced earlier on the same command encoder by desktop_skin.
+fn G.body(mut g:G) {
+    g.rows("palette",0,1,0)
+    g.rows("flesh",2,0,0)
+    g.rows("near",2,1,53)
+    g.rows("ease",2,2,0)
+    g.rows("solved",2,3,0)
+    let ids = g.m.types.insert(.None,.Vector { size:.Quad,scalar:bnaga.U32 },bnaga.Span {})
+    let links = g.m.types.insert(.None,.Vector { size:.Tri,scalar:bnaga.U32 },bnaga.Span {})
+    let index = g.arg(g.word,.BuiltIn(.VertexIndex))
+    let pos = g.arg(g.tri,loc(0,false))
+    let normal = g.arg(g.tri,loc(1,false))
+    let uv = g.arg(g.uv_type(),loc(2,false))
+    let shift = g.arg(g.tri,loc(3,false))
+    let joints = g.arg(ids,loc(4,false))
+    let weights = g.arg(g.quad,loc(5,false))
+    let pivot = g.arg(g.tri,loc(6,false))
+    let soft = g.arg(links,loc(7,false))
+    let fabric = g.arg(g.word,loc(8,false))
+    let fit = g.arg(g.quad,loc(9,false))
+    let p = g.local(g.tri,g.xyz(g.read(5,g.offset(index,2,0))))
+    let n = g.local(g.tri,g.xyz(g.read(5,g.offset(index,2,1))))
+    let swings = g.ge(joints,g.expr(.Splat { size:.Quad,value:g.u(66) }))
+    let zero = g.expr(.Splat { size:.Quad,value:g.r(0.0) })
+    let ones = g.expr(.Splat { size:.Quad,value:g.r(1.0) })
+    let firm = g.pick(swings,zero,weights)
+    g.deform(p,n,soft,joints,firm,g.add(pos,shift),normal,pivot)
+    g.fabric(p,n,fabric,g.dot(weights,g.pick(swings,ones,zero)))
+    let base = g.both(g.ne(g.bits(g.x(g.frame(26))),g.u(0)),g.lt(g.w(fit),g.r(0.0)))
+    g.vertex_out(g.load(p),g.load(n),uv,g.pick(base,g.xyz(fit),g.zero()))
+}

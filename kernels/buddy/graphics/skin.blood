@@ -1,0 +1,64 @@
+namespace drawblood
+
+fn G.garment(mut g:G, fit:bnaga.ExprId, sample:bnaga.ExprId) -> bnaga.ExprId {
+    let x = g.one(.Abs,g.x(fit))
+    let y = g.y(fit)
+    let d = g.sub(x,g.r(0.62))
+    let neck = g.add(g.r(0.81),g.mul(g.r(0.15),g.one(.Exp,g.mul(g.mul(g.r(-32.0),d),d))))
+    let cover = g.both(g.gt(g.z(fit),g.r(0.5)),g.both(g.both(g.gt(y,g.r(-0.26)),g.lt(y,neck)),
+        g.either(g.lt(x,g.r(1.06)),g.lt(y,g.r(0.35)))))
+    let edge = g.either(g.lt(g.sub(neck,y),g.r(0.024)),
+        g.either(g.lt(g.one(.Abs,g.sub(y,g.r(0.305))),g.r(0.012)),g.lt(y,g.r(-0.24))))
+    let suit = g.pick(g.gt(y,g.r(0.305)),g.rgb(0.43,0.19,0.29),g.rgb(0.235,0.137,0.235))
+    g.pick(cover,g.pack(g.pick(edge,g.rgb(0.90,0.56,0.48),suit),g.r(1.0)),sample)
+}
+
+// The desktop light is linear RGB. Compress the additional reflected light
+// into the remaining headroom before gamma and premultiplied coverage.
+fn G.reflection(mut g:G, n:bnaga.ExprId, base:bnaga.ExprId, diffuse:bnaga.ExprId) -> bnaga.ExprId {
+    let mean = g.frame(21)
+    let across = g.scale(g.xyz(g.frame(22)),g.x(n))
+    let up = g.scale(g.xyz(g.frame(23)),g.y(n))
+    let incident = g.max(g.add(g.add(g.xyz(mean),across),up),g.zero())
+    let edge = g.less1(g.sat(g.z(n)))
+    let coeff = g.add(g.r(0.58),g.mul(g.mul(g.r(0.55),edge),edge))
+    let offset = g.add(g.r(0.008),g.mul(g.mul(g.r(0.085),edge),edge))
+    let bounce = g.add(g.scale(diffuse,coeff),g.splat(offset))
+    let lit = g.scale(base,g.less1(g.mul(g.r(0.34),g.w(mean))))
+    let reflected = g.add(lit,g.mul(bounce,incident))
+    let brighter = g.max(g.sub(reflected,base),g.zero())
+    let room = g.max(g.sub(g.splat(g.r(1.0)),base),g.zero())
+    g.two(.Pow,g.add(g.min(base,reflected),g.mul(brighter,room)),g.splat(g.r(1.0/2.2)))
+}
+
+fn G.skin(mut g:G) {
+    g.rows("material",1,0,3)
+    let s = bnaga.Span {}
+    let texture = g.m.types.insert(.None,.Image { dim:.D2,arrayed:false,class:.Sampled { kind:.Float,multi:false } },s)
+    let filter = g.m.types.insert(.None,.Sampler { comparison:false },s)
+    let image = bind_buffer(mut g.m,mut g.f,"image",texture,.Handle,1,1)
+    let sampler = bind_buffer(mut g.m,mut g.f,"smooth_sampler",filter,.Handle,1,2)
+    let boolean = g.m.types.insert(.None,.Scalar(bnaga.BOOL),s)
+    let normal = g.arg(g.tri,loc(0,true))
+    let uv = g.arg(g.uv_type(),loc(1,true))
+    let fit = g.arg(g.tri,loc(2,true))
+    let front = g.arg(boolean,.BuiltIn(.FrontFacing))
+    let tint = g.read(1,g.u(0))
+    let shade = g.read(1,g.u(1))
+    let rim = g.read(1,g.u(2))
+    let texel = g.expr(.ImageSample { image,sampler,coordinate:uv,level:.Auto,
+        gather:.None,array_index:.None,offset:.None,depth_ref:.None,clamp_to_edge:false })
+    let c = g.garment(fit,g.mul(texel,tint))
+    let discard = g.lt(g.w(c),g.w(shade))
+    let mark = g.mark()
+    g.code.push(.Kill)
+    g.when(discard,mark)
+    let n = g.scale(g.unit(normal),g.pick(front,g.r(1.0),g.r(-1.0)))
+    let lit = g.smooth(-0.04,0.04,g.light(n))
+    let blend = g.either(g.lt(g.w(tint),g.r(0.0)),g.lt(g.w(shade),g.r(0.0)))
+    let alpha = g.pick(blend,g.w(c),g.r(1.0))
+    let edge = g.two(.Pow,g.sat(g.less1(g.dot(n,g.xyz(g.frame(4))))),g.w(rim))
+    let diffuse = g.two(.Pow,g.mul(g.xyz(c),g.mix3(g.xyz(shade),g.splat(g.r(1.0)),lit)),g.splat(g.r(2.2)))
+    let base = g.add(diffuse,g.scale(g.xyz(rim),edge))
+    g.pixel(g.scale(g.reflection(n,base,diffuse),alpha),alpha)
+}

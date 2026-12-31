@@ -5,6 +5,45 @@ functions into SPIR-V 1.5 for Vulkan 1.2. The Windows suite checks RTX 4090 resu
 references. Metal source generation is covered by the separate hand-built
 Phase 0 test. Neither path uses WGSL.
 
+## Phase 12 · Draw the desktop avatar and scene with Blood
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase12.ps1 -Verify
+scanopy run -- pwsh -NoProfile -File .\phase12.ps1 -LaunchOnly
+~~~
+
+Use the Phase 11 setup with Buddy's Phase 12 desktop renderer adapter.
+The launcher stages an isolated Windows profile with one VRM, the two
+mesh passes, all 12 Flesh Field passes and four graphics modules. With
+no switches it builds and opens Buddy. Exit through the tray menu.
+
+`kernels/buddy/graphics` builds typed bnaga IR in Blood using Buddy's
+`tools/drawblood/{builder,geometry}.blood` and DrawBlood's local
+`gpu/bnaga/compute_pass.blood`. The tissue build also requires
+`gpu/bnaga/workgroup_cache.blood` and `stage_workgroup_layout` in
+`tools/frontend.py`. Those helpers and the companion integration must
+be present in the two working trees.
+
+* `body` reads the solved mesh, applies tissue, contact and clothing
+  corrections, then projects the vertices using Buddy's camera.
+* `skin` samples the material texture, applies cutouts, two-sided lighting,
+  rim and screen light, and outputs premultiplied color.
+* `block` and `plain` draw the solid scene geometry.
+
+The builder validates SPIR-V and checks stage interfaces and bindings
+by reflection. Buddy verifies `graphics.json` hashes and creates the
+opaque, blended and block pipelines on its own wgpu DX12 device with
+4x MSAA. Look for `DrawBlood graphics ready` and rising presentation
+counts in the desktop log. The opt-in switch is
+`BUDDY_DRAWBLOOD_GRAPHICS=1`. Splats and multi-person renderers
+retain their existing paths.
+
+`-Verify` compares five 768×768 avatar frames and three frames with
+active tissue and a ledge against Buddy's WGSL renderer. Each frame
+must have fewer than 200 pixels with any channel differing by more
+than two levels. The verification directory holds the five mesh PNGs
+and the separate Phase 11 tissue comparison report.
+
 ## Phase 11 · Run Buddy's soft tissue solver on the desktop
 
 ~~~powershell
