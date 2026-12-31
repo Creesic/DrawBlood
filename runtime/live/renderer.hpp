@@ -1,16 +1,9 @@
 #pragma once
-#include "vulkan.hpp"
-
-struct Stage {
-    VkPipeline pipeline{};
-    VkPipelineLayout layout{};
-    VkDescriptorSetLayout schema{};
-    VkDescriptorSet set{};
-};
+#include "animation.hpp"
 
 // A single graphics/compute queue owns the particle buffers. No history
 // frames or CPU-generated displacement stream are needed by the player.
-struct Renderer: Vulkan {
+struct Renderer: Animation {
     Scene& scene;
     Buffer simulation, vertices, indices, camera;
     Stage solver[4];
@@ -98,8 +91,12 @@ struct Renderer: Vulkan {
         vkUpdateDescriptorSets(device,1,&w,0,nullptr);
     }
 
-    void setupMesh(const fs::path& folder) {
+    void setupMesh(const fs::path& folder,bool verify) {
         vertices=buffer(sizeof(Vertex)*(Scene::N+Scene::extra),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        auto* data=reinterpret_cast<Vertex*>(vertices.data);
+        scene.attributes(data);
+        scene.stage(data);
+        if (scene.animated) setupAnimation(scene,data,verify);
         camera=buffer(sizeof(Bone),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         std::vector<u32> ids;
         for (u32 i=0;i<Scene::materials;++i) {
@@ -123,19 +120,25 @@ struct Renderer: Vulkan {
     }
 
     VkPipeline makePipeline(VkRenderPass pass) {
-        auto vs=shader("buddy_mesh"), fs=shader("buddy_surface");
+        const char* vertex=scene.animated?"buddy_skinned":"buddy_mesh";
+        auto vs=shader(vertex), fs=shader("buddy_surface");
         VkPipelineShaderStageCreateInfo stages[]={
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_VERTEX_BIT,vs,"buddy_mesh"},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_VERTEX_BIT,vs,vertex},
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_FRAGMENT_BIT,fs,"buddy_surface"}};
         VkVertexInputBindingDescription bindings[]={{0,sizeof(Vertex),VK_VERTEX_INPUT_RATE_VERTEX},
-                                                   {1,sizeof(Bone),VK_VERTEX_INPUT_RATE_INSTANCE}};
-        VkVertexInputAttributeDescription attr[10]{};
+                                                   {1,sizeof(Bone),VK_VERTEX_INPUT_RATE_INSTANCE},
+                                                   {2,32,VK_VERTEX_INPUT_RATE_VERTEX}};
+        VkVertexInputAttributeDescription attr[11]{};
         for (u32 i=0;i<3;++i) attr[i]={i,0,VK_FORMAT_R32G32B32A32_SFLOAT,i*16};
         for (u32 i=3;i<7;++i) attr[i]={i,0,VK_FORMAT_R32_UINT,48+(i-3)*4};
         for (u32 i=7;i<10;++i) attr[i]={i,1,VK_FORMAT_R32G32B32A32_SFLOAT,(i-7)*16};
+        if (scene.animated) {
+            attr[0].binding=2;
+            attr[10]={10,2,VK_FORMAT_R32G32B32A32_SFLOAT,16};
+        }
         VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        input.vertexBindingDescriptionCount=2; input.pVertexBindingDescriptions=bindings;
-        input.vertexAttributeDescriptionCount=10; input.pVertexAttributeDescriptions=attr;
+        input.vertexBindingDescriptionCount=scene.animated?3:2; input.pVertexBindingDescriptions=bindings;
+        input.vertexAttributeDescriptionCount=scene.animated?11:10; input.pVertexAttributeDescriptions=attr;
         VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
         assembly.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         VkPipelineViewportStateCreateInfo view{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
@@ -176,9 +179,9 @@ struct Renderer: Vulkan {
         vkCmdSetViewport(cmd,0,1,&vp);
         vkCmdSetScissor(cmd,0,1,&start.renderArea);
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);
-        VkBuffer buffers[]={vertices.handle,camera.handle};
-        VkDeviceSize offsets[]={0,0};
-        vkCmdBindVertexBuffers(cmd,0,2,buffers,offsets);
+        VkBuffer buffers[]={vertices.handle,camera.handle,skinOutput.handle};
+        VkDeviceSize offsets[]={0,0,0};
+        vkCmdBindVertexBuffers(cmd,0,scene.animated?3:2,buffers,offsets);
         vkCmdBindIndexBuffer(cmd,indices.handle,0,VK_INDEX_TYPE_UINT32);
         vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,drawLayout,1,1,&state,0,nullptr);
         for (auto& m:materials) {
@@ -189,6 +192,7 @@ struct Renderer: Vulkan {
     }
 
     void closeRenderer() {
+        if (scene.animated) closeAnimation();
         for (auto& stage:solver) {
             vkDestroyPipeline(device,stage.pipeline,nullptr);
             vkDestroyPipelineLayout(device,stage.layout,nullptr);

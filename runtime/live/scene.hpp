@@ -68,6 +68,10 @@ struct Scene {
     static constexpr u32 N=24951, materials=13, extra=12;
     std::vector<Skin> mesh;
     std::vector<Pose> poses;
+    struct Bounds { V lo,hi; };
+    std::vector<Bounds> bounds;
+    u32 frames{};
+    bool animated;
     std::vector<UV> uv;
     std::array<std::vector<u32>, materials> batches;
     std::vector<Size> sizes;
@@ -77,11 +81,17 @@ struct Scene {
     float yaw=.10f, pitch=.11f, zoom=1, height=2;
     V center{};
 
-    explicit Scene(const fs::path& folder) {
+    explicit Scene(const fs::path& folder, bool gpuAnimation):animated(gpuAnimation) {
         mesh=readFile<Skin>(folder/"vertices.bin", N);
         uv=readFile<UV>(folder/"uv.bin", N);
-        poses=readFile<Pose>(folder/"sit_and_stand.pose");
-        require(poses.size()>=2 && poses.size()<=601, "Invalid animation");
+        if (animated) {
+            bounds=readFile<Bounds>("bounds.bin");
+            frames=u32(bounds.size());
+        } else {
+            poses=readFile<Pose>(folder/"sit_and_stand.pose");
+            frames=u32(poses.size()-1);
+        }
+        require(frames>=1 && frames<=600, "Invalid animation");
         for (const auto& v:mesh) for (int i=0;i<4;++i)
             require(v.bones[i]<192 && v.nodes[i]<3000, "Invalid deformation index");
         for (auto face:readFile<Face>(folder/"triangles.bin",36470)) {
@@ -115,11 +125,22 @@ struct Scene {
         require(n==3000, "Bad simulation capacity");
     }
 
-    void skin(u32 frame, Vertex* out, Bone& camera, float aspect, bool advance) {
+    void attributes(Vertex* out) const {
+        for (u32 i=0;i<N;++i) {
+            auto& a=out[i];
+            auto& v=mesh[i];
+            a={};
+            a.u=uv[i].u; a.v=uv[i].v;
+            for (int j=0;j<4;++j) {
+                a.index[j]=v.nodes[j]*2;
+                a.weight[j]=v.weights[j]*v.bind.w;
+            }
+        }
+    }
+
+    Bounds cpuSkin(u32 frame, Vertex* out, V front) const {
         const Pose& pose=poses[frame+1];
         V lo{1e6f,1e6f,1e6f}, hi=lo*-1;
-        float c=std::cos(yaw),s=std::sin(yaw),t=std::cos(pitch),u=std::sin(pitch);
-        V right{c,0,-s}, up{-u*s,t,-u*c}, front{t*s,u,t*c};
         for (size_t i=0;i<N;++i) {
             const Skin& v=mesh[i];
             V bind=v.bind.xyz+v.morph.xyz*pose.joints[0].w, p{}, normal{};
@@ -128,20 +149,23 @@ struct Scene {
                 auto& bone=pose.bones[v.bones[j]];
                 p=p+bone.apply(bind,1)*v.skin[j];
                 normal=normal+bone.apply(v.normal.xyz,0)*v.skin[j];
-                a.index[j]=v.nodes[j]*2;
-                a.weight[j]=v.weights[j]*v.bind.w;
             }
             lo={std::min(lo.x,p.x),std::min(lo.y,p.y),std::min(lo.z,p.z)};
             hi={std::max(hi.x,p.x),std::max(hi.y,p.y),std::max(hi.z,p.z)};
             a.position={p,1};
-            a.u=uv[i].u;
-            a.v=uv[i].v;
             V n=normal.unit();
             float key=std::clamp(n.dot({.30f,.58f,.74f}),-1.f,1.f);
             a.light=.69f+.16f*std::clamp(3*key+.5f,0.f,1.f)+.13f*key;
             float rim=1-std::abs(n.dot(front));
             a.rim=.09f*rim*rim*rim;
         }
+        return {lo,hi};
+    }
+
+    void update(u32 frame, Vertex* out, Bone& camera, float aspect, bool advance) {
+        float c=std::cos(yaw),s=std::sin(yaw),t=std::cos(pitch),u=std::sin(pitch);
+        V right{c,0,-s}, up{-u*s,t,-u*c}, front{t*s,u,t*c};
+        const auto [lo,hi]=animated?bounds[frame]:cpuSkin(frame,out,front);
         V aim=(lo+hi)*.5f;
         float fit=std::max({1.68f, (hi.y-lo.y)*1.22f, (hi.x-lo.x)*1.28f/aspect});
         if (frame==0) { center=aim; height=fit; }
@@ -149,6 +173,9 @@ struct Scene {
         float scale=zoom*2/height;
         auto row=[&](V axis,float k,float bias) { return Row{axis*k,bias-axis.dot(center)*k}; };
         camera={row(right,scale/aspect,0),row(up,-scale,0),row(front,-.14f,.5f)};
+    }
+
+    void stage(Vertex* out) const {
         // Screen background, ledge top and front. Zero weights leave the stage rigid.
         auto quad=[&](int start,V a,V b,V d,float w,float light) {
             for (int j=0;j<4;++j) {

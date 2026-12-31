@@ -1,6 +1,6 @@
 namespace blood.gpu
 
-priv enum Extra { None, Drive, Links }
+priv enum Extra { None, Drive, Links, Blend, Compose, Skin }
 
 priv fn float_signature(p: Program, k: Kernel, func: blood.DefFn) -> Extra fails { Problem } {
     let particle = p.particle.is_some()
@@ -70,6 +70,9 @@ priv fn lower_float(p: Program) -> bnaga.Module fails { Problem } {
     let last = p.items.len() - 1
     let k = p.items[last]
     let .Fn { func } = k.def.kind else { fail Problem { at: 0, why: "expected function" } }
+    if !p.particle.is_some() && func.params.len() >= 5 {
+        return lower_animation(p, k, func)?
+    }
     let extra = float_signature(p, k, func)?
     let output_slot = if extra is .None { 2u32 } else { 3u32 }
     let branch = single(k, func.body)?
@@ -153,6 +156,9 @@ pub fn compile_float() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     try {
         let p = load_program(false)?
         let m = lower_float(p)?
+        if m.globals.len() == 5 {
+            return validate_and_emit(m, [bnaga.USE_READ, bnaga.USE_READ, bnaga.USE_READ, bnaga.USE_WRITE, bnaga.USE_READ])
+        }
         validate_and_emit(m)
     } catch { e => refuse("kernel.blood byte ${e.at}: ${e.why}") }
 }

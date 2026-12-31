@@ -1,4 +1,4 @@
-param([string]$Capture, [switch]$BuildOnly, [switch]$Verify)
+param([string]$Capture, [switch]$BuildOnly, [switch]$Verify, [switch]$Animated)
 $ErrorActionPreference = 'Stop'
 . G:\xr\config\BuildPaths.ps1 -Checkout $PSScriptRoot -Variant phase0 | Out-Null
 $env:DRAWBLOOD_BGPU = Join-Path $env:XR_WORK_DIR 'bgpu'
@@ -16,5 +16,6 @@ if (!$Capture) { throw 'Supply -Capture with the output directory from Buddy mot
 $inputs = @((Resolve-Path -LiteralPath $Capture).Path)
 if ($BuildOnly) { $inputs += '--build-only' }
 if ($Verify) { $inputs += '--verify' }
+if ($Animated) { $inputs += '--animated' }
 scanopy run -- python -B "$PSScriptRoot\tools\buddy_live.py" @inputs
 exit $LASTEXITCODE

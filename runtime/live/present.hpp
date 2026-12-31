@@ -3,7 +3,7 @@
 
 struct Player: Renderer {
     using Renderer::Renderer;
-    bool verify=false, resize=true, paused=false, reset=true;
+    bool verify=false, resize=true, paused=false, reset=true, half=false, slow=false;
     u32 frame=0, hold=0, shown=0;
     VkExtent2D extent{};
     VkSwapchainKHR chain{};
@@ -122,17 +122,21 @@ struct Player: Renderer {
         if (r==VK_SUBOPTIMAL_KHR) resize=true;
         else VK(r);
         auto& t=images[idx];
-        bool step=reset || !paused;
+        bool sample=reset || !paused;
+        if (sample) half=!reset && slow && !half;
+        bool step=sample && !half;
         if (reset) { frame=hold=0; reset=false; }
-        else if (step && frame+2<scene.poses.size()) ++frame;
+        else if (step && frame+1<scene.frames) ++frame;
         else if (step && ++hold>=60) frame=hold=0;
-        scene.skin(frame,reinterpret_cast<Vertex*>(vertices.data),*reinterpret_cast<Bone*>(camera.data),
+        scene.update(frame,reinterpret_cast<Vertex*>(vertices.data),*reinterpret_cast<Bone*>(camera.data),
                    float(extent.width)/extent.height,step);
         begin();
         if (step) simulate(std::min(frame+hold,599u));
+        if (scene.animated && sample) animate(frame,scene.frames,half);
         draw(pass,pipeline,t.fb,extent);
-        bool snap=verify && (shown==0 || shown==180 || shown==400);
-        if (verify && step) {
+        u32 sampleId=scene.animated?shown/2:shown;
+        bool snap=verify && !half && (sampleId==0 || sampleId==180 || sampleId==400);
+        if (verify && sample) {
             VkMemoryBarrier stateRead{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             stateRead.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
             stateRead.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
@@ -155,7 +159,8 @@ struct Player: Renderer {
             VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,snap?VK_PIPELINE_STAGE_TRANSFER_BIT:VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,snap?VK_ACCESS_TRANSFER_READ_BIT:VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,0);
         submit(t.ready);
-        if (verify) history.write(reinterpret_cast<char*>(simulation.data+scene.offsets[0]),96000);
+        if (verify && step) history.write(reinterpret_cast<char*>(simulation.data+scene.offsets[0]),96000);
+        if (verify && scene.animated) auditAnimation(shown);
         VkPresentInfoKHR info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         info.waitSemaphoreCount=1; info.pWaitSemaphores=&t.ready;
         info.swapchainCount=1; info.pSwapchains=&chain; info.pImageIndices=&idx;

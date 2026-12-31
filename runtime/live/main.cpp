@@ -28,6 +28,7 @@ static LRESULT CALLBACK windowProc(HWND hwnd,UINT msg,WPARAM key,LPARAM arg) {
     case WM_KEYDOWN:
         if (key==VK_ESCAPE) PostQuitMessage(0);
         if (key==VK_SPACE && !(arg&(1<<30))) p->paused=!p->paused;
+        if (key=='S' && p->scene.animated && !(arg&(1<<30))) p->slow=!p->slow;
         if (key=='R') {
             p->reset=true; p->scene.zoom=1; p->scene.yaw=.10f; p->scene.pitch=.11f;
         }
@@ -40,9 +41,11 @@ static LRESULT CALLBACK windowProc(HWND hwnd,UINT msg,WPARAM key,LPARAM arg) {
 int wmain(int argc,wchar_t** argv) try {
     require(argc==3,"Expected a capture directory and live or verify");
     fs::path capture=argv[1];
-    Scene scene(capture);
+    std::wstring mode=argv[2];
+    Scene scene(capture,mode==L"verify9" || mode==L"live9");
     Player player(scene);
-    player.verify=std::wstring(argv[2])==L"verify";
+    player.verify=mode==L"verify" || mode==L"verify9";
+    player.slow=player.verify && scene.animated;
     if (player.verify) player.history.open("state.bin",std::ios::binary);
     SetProcessDPIAware();
     WNDCLASSW wc{};
@@ -59,7 +62,7 @@ int wmain(int argc,wchar_t** argv) try {
     SetWindowLongPtrW(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&player));
     player.init(hwnd,player.verify);
     player.setupSolver();
-    player.setupMesh(capture);
+    player.setupMesh(capture,player.verify);
     ShowWindow(hwnd,SW_SHOW);
     UpdateWindow(hwnd);
     using Clock=std::chrono::steady_clock;
@@ -76,16 +79,17 @@ int wmain(int argc,wchar_t** argv) try {
         if (!running) break;
         if (IsIconic(hwnd)) { WaitMessage(); tick=Clock::now(); continue; }
         player.render();
-        if (player.verify && player.shown==432) {
+        if (player.verify && player.shown==(scene.animated?864u:432u)) {
             SetWindowPos(hwnd,nullptr,0,0,w-50,h-50,SWP_NOZORDER|SWP_NOMOVE|SWP_NOACTIVATE);
         }
-        if (player.verify && player.shown>=510) break;
+        if (player.verify && player.shown>=(scene.animated?1020u:510u)) break;
         auto now=Clock::now();
         double seconds=std::chrono::duration<double>(now-last).count();
         if (seconds>=1) {
             int fps=int((player.shown-prior)/seconds+.5);
-            auto title=std::wstring(L"Buddy   |   DrawBlood   |   RTX 4090   |   ")+
+            auto title=std::wstring(scene.animated?L"Buddy   |   GPU skinning   |   RTX 4090   |   ":L"Buddy   |   DrawBlood   |   RTX 4090   |   ")+
                 (player.paused?L"Paused":std::to_wstring(fps)+L" fps")+L"   |   Space: pause    R: reset";
+            if (scene.animated) title+=player.slow?L"    S: normal speed":L"    S: slow motion";
             SetWindowTextW(hwnd,title.c_str());
             if (player.verify || prior==0 || player.shown/1800!=prior/1800)
                 trace<<"PRESENT|"<<player.shown<<"|"<<player.frame<<"|"<<fps<<std::endl;

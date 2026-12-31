@@ -8,7 +8,7 @@ priv fn vertex_field(k: Kernel, e: std.meta.Expr, name: str) -> u32 fails { Prob
 
 priv fn graphics_signature(p: Program, k: Kernel, func: blood.DefFn) fails { Problem } {
     let vertex = p.stage is .Vertex
-    let deform = vertex && func.params.len() == 11
+    let deform = vertex && (func.params.len() == 11 || func.params.len() == 12)
     if !deform && func.params.len() != (if vertex { 2u64 } else { 1u64 }) {
         fail problem(k, func.body, "graphics input count")
     }
@@ -18,7 +18,7 @@ priv fn graphics_signature(p: Program, k: Kernel, func: blood.DefFn) fails { Pro
             let t = k.def.types[ty.id]
             if deform && i >= 3 && i < 7 {
                 if t is .Scalar { kind: .U32 } { continue }
-            } else if deform && i == 10 {
+            } else if deform && i + 1 == func.params.len() {
                 if t is .Slice { elem } && k.def.types[elem.id] is .Simd { lane: .F32, width: 4 } { continue }
             } else if t is .Simd { lane: .F32, width: 4 } { continue }
         }
@@ -89,8 +89,8 @@ priv fn lower_graphics(p: Program) -> bnaga.Module fails { Problem } {
     } else { vec4 }
     f.result = .Some(bnaga.FunctionResult { ty: record, binding: if vertex { .None } else { location(0, false) } })
     let frame = Frame { item: last }
-    let deform = vertex && func.params.len() == 11
-    let count = if deform { 10u64 } else { func.params.len() }
+    let deform = vertex && func.params.len() >= 11
+    let count = if deform { func.params.len()-1 } else { func.params.len() }
     for i in 0..count {
         let ty = if i >= 3 && i < 7 { m.types.insert(.None, .Scalar(bnaga.U32), s) } else { vec4 }
         f.arguments.push(bnaga.FunctionArgument { name: .None, ty, binding: location(i.to_u32(), !vertex) })

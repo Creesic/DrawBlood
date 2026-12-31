@@ -1,0 +1,51 @@
+namespace kernels
+
+fn dot4(a: simd<f32, 4>, b: simd<f32, 4>) -> f32 {
+    let v = a * b
+    std.simd.f32x4.lane(v, 0u64) + std.simd.f32x4.lane(v, 1u64) +
+        std.simd.f32x4.lane(v, 2u64) + std.simd.f32x4.lane(v, 3u64)
+}
+
+fn transform(v: simd<f32, 4>, x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>, w: f32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([dot4(v, x), dot4(v, y), dot4(v, z), 0.0f32]) * std.simd.f32x4.splat(w)
+}
+
+fn skin_vertex(bind: simd<f32, 4>, morph: simd<f32, 4>, weights: simd<f32, 4>, blink: f32,
+               ax: simd<f32, 4>, ay: simd<f32, 4>, az: simd<f32, 4>,
+               bx: simd<f32, 4>, by: simd<f32, 4>, bz: simd<f32, 4>,
+               cx: simd<f32, 4>, cy: simd<f32, 4>, cz: simd<f32, 4>,
+               dx: simd<f32, 4>, dy: simd<f32, 4>, dz: simd<f32, 4>) -> simd<f32, 4> {
+    let v = bind + morph * std.simd.f32x4.splat(blink)
+    let p = transform(v, ax, ay, az, std.simd.f32x4.lane(weights, 0u64)) +
+            transform(v, bx, by, bz, std.simd.f32x4.lane(weights, 1u64)) +
+            transform(v, cx, cy, cz, std.simd.f32x4.lane(weights, 2u64)) +
+            transform(v, dx, dy, dz, std.simd.f32x4.lane(weights, 3u64))
+    if std.simd.f32x4.lane(bind, 3u64) > 0.0f32 {
+        p + std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    } else {
+        p / std.simd.f32x4.splat(std.f32.sqrt(dot4(p, p) + 0.0000000001f32))
+    }
+}
+
+// Even invocations produce positions. Odd invocations transform normals
+// with w=0 so translation and the blink displacement cannot affect them.
+/// @gpu(compute, workgroup: 64)
+pub fn buddy_skin(i: u32, src: [simd<f32, 4>], ids: [u32], pose: [simd<f32, 4>],
+                  mut surface: [simd<f32, 4>], count: u32, gain: f32) {
+    if i < count {
+        surface[i] = skin_vertex(src[i * 3u32 + 0u32], src[i * 3u32 + 1u32], src[i * 3u32 + 2u32],
+            std.simd.f32x4.lane(pose[579u32], 3u64) * gain,
+            pose[ids[i * 12u32 + 0u32] % 582u32],
+            pose[ids[i * 12u32 + 1u32] % 582u32],
+            pose[ids[i * 12u32 + 2u32] % 582u32],
+            pose[ids[i * 12u32 + 3u32] % 582u32],
+            pose[ids[i * 12u32 + 4u32] % 582u32],
+            pose[ids[i * 12u32 + 5u32] % 582u32],
+            pose[ids[i * 12u32 + 6u32] % 582u32],
+            pose[ids[i * 12u32 + 7u32] % 582u32],
+            pose[ids[i * 12u32 + 8u32] % 582u32],
+            pose[ids[i * 12u32 + 9u32] % 582u32],
+            pose[ids[i * 12u32 + 10u32] % 582u32],
+            pose[ids[i * 12u32 + 11u32] % 582u32])
+    }
+}

@@ -9,6 +9,7 @@ import tempfile
 import numpy as np
 
 from buddy_gpu import capture, pack, kernels, native, KERNELS
+from buddy_animation import animation_shaders, prepare_animation, verify_animation
 from compile_gpu import compile_kernel
 from frontend import BUILD, TEXTURE_OPS, compiler
 from probe import ROOT, run, sha
@@ -17,15 +18,18 @@ from verify import require
 from vulkan import OUT
 
 
-def graphics(work, tool):
+def graphics(work, tool, animated=False):
     shaders = {}
     for stage, entry in (("vertex", "buddy_mesh"), ("fragment", "buddy_surface")):
         src = (KERNELS / f"live_{stage}.blood").read_bytes()
         vertex = stage == "vertex"
+        if vertex and animated:
+            src = (KERNELS / "skinned_vertex.blood").read_bytes()
+            entry = "buddy_skinned"
         if not vertex:
             src = TEXTURE_OPS.read_bytes() + b"\n" + src
         spec = dict(entry=entry, stage=stage, tissue=vertex, outputs=["vec4"],
-                    inputs=["vec4"]*3 + ["uint"]*4 + ["vec4"]*3 if vertex else ["vec4"],
+                    inputs=["vec4"]*3 + ["uint"]*4 + ["vec4"]*(3+animated) if vertex else ["vec4"],
                     resources=[] if vertex else ["texture2D", "sampler"])
         folder = work / stage
         manifest = compile_kernel(tool, folder, src, spec, None)
@@ -77,18 +81,23 @@ def stage_textures(dest):
     rgba.tofile(dest / "ledge.rgba")
 
 
-def prepare_live(folder, verify=False):
+def prepare_live(folder, verify=False, animated=False):
     work = Path(tempfile.mkdtemp(dir=BUILD))
     print(f"Live work: {work}", flush=True)
     data = capture(folder)
     layout, stages, upload = pack(data, 3000)
-    shaders = graphics(work, compiler())
+    tool = compiler()
+    shaders = graphics(work, tool, animated)
+    if animated:
+        shaders.update(animation_shaders(work, tool))
     shaders.update(kernels(work, stages))
     root = OUT / "live"
     root.mkdir(exist_ok=True)
     dest = Path(tempfile.mkdtemp(dir=root, prefix="buddy-"))
     exe = build_player(work, dest)
     stage_textures(dest)
+    if animated:
+        prepare_animation(folder, dest)
     for name, (shader, digest) in shaders.items():
         shutil.copyfile(shader, dest / name)
         require(sha(dest / name) == digest, "shader changed during staging")
@@ -105,7 +114,7 @@ def prepare_live(folder, verify=False):
         (work / "upload.bin").write_bytes(upload)
         (work / "frames.bin").write_bytes(b"\1" + data["drives"].tobytes())
         run(cpu, cwd=work)
-    meta = dict(work=str(work), capture=str(folder), pose=sha(folder / "sit_and_stand.pose"),
+    meta = dict(work=str(work), capture=str(folder), pose=sha(folder / "sit_and_stand.pose"), animated=animated,
                 frames=data["frames"]-1, offsets=offsets, passes=slots,
                 shaders={name: digest for name, (_, digest) in shaders.items()}, player=sha(exe))
     (dest / "build.json").write_text(json.dumps(meta, indent=2) + "\n")
@@ -114,6 +123,7 @@ def prepare_live(folder, verify=False):
 
 
 def verify_run(dest):
+    meta = json.loads((dest / "build.json").read_text())
     lines = (dest / "viewer.log").read_text().splitlines()
     require("VALIDATION|sync" in lines and not any(s.startswith("ISSUE|") for s in lines), "validation issue")
     require(any(s.startswith("GPU|NVIDIA GeForce RTX 4090|") for s in lines), "wrong GPU")
@@ -124,12 +134,12 @@ def verify_run(dest):
             pixels = np.fromfile(dest / (label + ".bgra"), "u1").reshape(int(h), int(w), 4)
             png(dest / (label + ".png"), pixels[:, :, [2, 1, 0, 3]])
             frames.append(pixels)
-    require(len(frames) == 3 and lines[-1].startswith("DONE|510|")
+    total = 1020 if meta["animated"] else 510
+    require(len(frames) == 3 and lines[-1].startswith(f"DONE|{total}|")
             and len(set(s for s in lines if s.startswith("SWAPCHAIN|"))) >= 2,
             "incomplete presentation test")
     for a, b in zip(frames, frames[1:]):
         require(np.count_nonzero(np.any(a != b, axis=2)) > a.shape[0]*a.shape[1]*.02, "static output")
-    meta = json.loads((dest / "build.json").read_text())
     cpu = np.memmap(Path(meta["work"]) / "cpu.bin", "<f4", "r", shape=(600, 3000, 8))
     gpu = np.memmap(dest / "state.bin", "<f4", "r", shape=(510, 3000, 8))
     error = 0.0
@@ -138,8 +148,10 @@ def verify_run(dest):
         diff = np.abs(state - ref)
         require(np.all(diff <= 1e-6 + 1e-5 * np.abs(ref)), f"simulation mismatch at frame {i}")
         error = max(error, float(diff[:, :3].max()))
-    report = dict(status="passed", frames=len(gpu), position_max_m=error, validation_issues=0,
+    report = dict(status="passed", frames=total, solver_steps=len(gpu), position_max_m=error, validation_issues=0,
                   presentation=[s for s in lines if s.startswith(("PRESENT|", "SWAPCHAIN|", "DONE|"))])
+    if meta["animated"]:
+        report["animation"] = verify_animation(dest, meta)
     (dest / "results.json").write_text(json.dumps(report, indent=2) + "\n")
     print(f"PASS: {dest / 'results.json'}")
 
@@ -147,12 +159,14 @@ def verify_run(dest):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("capture", type=Path)
+    parser.add_argument("--animated", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--build-only", action="store_true")
     mode.add_argument("--verify", action="store_true")
     args = parser.parse_args()
-    player = prepare_live(args.capture.resolve(), args.verify)
+    player = prepare_live(args.capture.resolve(), args.verify, args.animated)
     if not args.build_only:
-        run(player, args.capture.resolve(), "verify" if args.verify else "live", cwd=player.parent)
+        mode = "verify" if args.verify else "live"
+        run(player, args.capture.resolve(), mode + ("9" if args.animated else ""), cwd=player.parent)
         if args.verify:
             verify_run(player.parent)

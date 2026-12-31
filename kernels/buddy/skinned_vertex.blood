@@ -1,0 +1,39 @@
+namespace kernels
+
+pub struct VertexOut {
+    clip: simd<f32, 4>
+    varying: simd<f32, 4>
+}
+
+fn project(p: simd<f32, 4>, row: simd<f32, 4>) -> f32 {
+    let q = p * row
+    std.simd.f32x4.lane(q, 0u64) + std.simd.f32x4.lane(q, 1u64) +
+        std.simd.f32x4.lane(q, 2u64) + std.simd.f32x4.lane(row, 3u64)
+}
+
+fn lighting(attr: simd<f32, 4>, n: simd<f32, 4>, view: simd<f32, 4>) -> simd<f32, 4> {
+    let key = project(n, std.simd.f32x4.from_array([0.30f32, 0.58f32, 0.74f32, 0.0f32]))
+    let shade = 3.0f32 * key + 0.5f32
+    let band = if shade > 1.0f32 { 1.0f32 } else { if shade < 0.0f32 { 0.0f32 } else { shade } }
+    let light = 0.69f32 + 0.16f32 * band + 0.13f32 * key
+    let facing = (project(n, view) - std.simd.f32x4.lane(view, 3u64)) / 0.14f32
+    let rim = if facing > 0.0f32 { 1.0f32 - facing } else { 1.0f32 + facing }
+    if std.simd.f32x4.lane(n, 3u64) > 0.0f32 { attr } else {
+        std.simd.f32x4.from_array([std.simd.f32x4.lane(attr, 0u64), std.simd.f32x4.lane(attr, 1u64),
+            light, 0.09f32 * rim * rim * rim])
+    }
+}
+
+// Four even indices select the position vectors of the solver's Particle records.
+/// @gpu(vertex)
+pub fn buddy_skinned(p: simd<f32, 4>, uv_light: simd<f32, 4>, weights: simd<f32, 4>,
+                  a: u32, b: u32, c: u32, d: u32,
+                  x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>,
+                  normal: simd<f32, 4>, tissue: [simd<f32, 4>]) -> VertexOut {
+    let q = p + tissue[a % 6000u32] * std.simd.f32x4.splat(std.simd.f32x4.lane(weights, 0u64))
+              + tissue[b % 6000u32] * std.simd.f32x4.splat(std.simd.f32x4.lane(weights, 1u64))
+              + tissue[c % 6000u32] * std.simd.f32x4.splat(std.simd.f32x4.lane(weights, 2u64))
+              + tissue[d % 6000u32] * std.simd.f32x4.splat(std.simd.f32x4.lane(weights, 3u64))
+    let pos = std.simd.f32x4.from_array([project(q, x), project(q, y), project(q, z), 1.0f32])
+    VertexOut { clip: if std.simd.f32x4.lane(p, 3u64) > 0.0f32 { pos } else { p + std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32]) }, varying: lighting(uv_light, normal, z) }
+}

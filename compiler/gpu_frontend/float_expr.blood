@@ -1,6 +1,7 @@
 namespace blood.gpu
 
 priv struct FloatInputs {
+    table: Option<bnaga.ExprId> = .None
     index: bnaga.ExprId, input: bnaga.ExprId, dt: bnaga.ExprId, zero: bnaga.ExprId
     vec4: bnaga.TypeId, record: bnaga.TypeId
     literals: Map<u32, bnaga.ExprId>
@@ -50,6 +51,8 @@ priv fn expression(p: Program, inputs: FloatInputs, frame: Frame, e: std.meta.Ex
         .Block { .. } => expression(p, inputs, frame, single(k, e)?, mut f)?
         .Param { index } => {
             if p.stage is .Compute && frame.item + 1 == p.items.len() {
+                if inputs.extra is .Skin && index == 6 { return inputs.dt }
+                if inputs.extra is .Blend && index == 5 { return inputs.dt }
                 let dt_slot = if inputs.extra is .None { 4u32 } else { 5u32 }
                 if index != dt_slot || !p.particle.is_some() { fail problem(k, e, "expected dt or an indexed input") }
                 return inputs.dt
@@ -68,7 +71,7 @@ priv fn expression(p: Program, inputs: FloatInputs, frame: Frame, e: std.meta.Ex
             expression(p, inputs, inner, body, mut f)?
         }
         .Index { base, index } => {
-            if p.stage is .Vertex && frame.item + 1 == p.items.len() && arg_is(k, base, 10) {
+            if p.stage is .Vertex && frame.item + 1 == p.items.len() && arg_is(k, base, frame.args.len().to_u32()) {
                 if k.def.exprs[index.id] is .Binary { op: .Rem, lhs, rhs }
                     && k.def.exprs[lhs.id] is .Param { index: n } && n >= 3 && n < 7
                     && k.def.exprs[rhs.id] is .Lit { lit: .U32 { value: 6000 } } {
@@ -80,6 +83,9 @@ priv fn expression(p: Program, inputs: FloatInputs, frame: Frame, e: std.meta.Ex
             }
             if !(p.stage is .Compute) { fail problem(k, e, "unsupported graphics buffer load") }
             if frame.item + 1 != p.items.len() { fail problem(k, e, "no helper loads") }
+            if inputs.extra is .Skin | .Blend | .Compose {
+                return animation_load(k, e, base, index, inputs, mut f)?
+            }
             let .Param { index: slot } = k.def.exprs[base.id] else { fail problem(k, e, "expected input slice") }
             if slot != 1 && !(slot == 2 && inputs.extra is .Drive) {
                 fail problem(k, e, "only guarded input loads are allowed")
@@ -133,6 +139,10 @@ priv fn expression(p: Program, inputs: FloatInputs, frame: Frame, e: std.meta.Ex
         }
         .Call { callee, args, has_member: false, .. } => {
             let id = target(k, callee, e)?
+            if id == 0xffff_ffffu64 {
+                let arg = expression(p, inputs, frame, args[0].value, mut f)?
+                return f.exprs.push(.Math { fun: .Sqrt, arg, arg1: .None, arg2: .None, arg3: .None }, s)
+            }
             if id == 0 {
                 let base = expression(p, inputs, frame, args[0].value, mut f)?
                 let lane = args[1].value

@@ -5,6 +5,38 @@ functions into SPIR-V 1.5 for Vulkan 1.2. The Windows suite checks RTX 4090 resu
 references. Metal source generation is covered by the separate hand-built
 Phase 0 test. Neither path uses WGSL.
 
+## Phase 9 · Animate and skin Buddy on the GPU
+
+~~~powershell
+scanopy run -- pwsh -NoProfile -File .\phase9.ps1
+~~~
+
+This standalone viewer plays Buddy's recorded sit-and-stand motion at
+60 Hz on the RTX 4090. Press **S** for half speed with an interpolated pose
+between each pair of keys. Press **Space** to pause, **R** to restart and
+reset the camera, or **Esc** to quit. Drag to orbit and scroll to zoom.
+Use the Phase 8 prerequisites and capture files below, plus NumPy and
+the capture's `skeleton.bin`. Supply `-Capture <directory>` to select a capture.
+
+At build time, [the capture converter](tools/buddy_animation.py) derives
+parent-relative affine keys from 192 recorded skinning transforms and
+prepares camera bounds. The CPU controls playback and the camera. On the
+GPU, [keyframe](kernels/buddy/keyframe.blood) blends local matrix rows
+and [hierarchy](kernels/buddy/hierarchy.blood) composes the bone transforms
+in four passes. [Skin](kernels/buddy/skin.blood) applies the blink shape
+and four bone weights per vertex, writing positions and normalized normals
+directly into a Vulkan vertex buffer. The [vertex shader](kernels/buddy/skinned_vertex.blood)
+combines that mesh with the live tissue simulation. The recorded motion
+includes secondary bone movement. The viewer does not run Buddy's motion
+controller or change the installed desktop app.
+
+* `-BuildOnly` compiles nine Blood shaders and the player without opening a window.
+* `-Verify` presents 1,020 frames at half speed, resizes the window and
+  crosses the loop boundary. It checks every bone palette, 510 solver
+  steps and 34 complete meshes of 24,951 vertices against CPU references.
+  Leave the controls untouched. The printed player directory contains
+  snapshots, Vulkan validation logs, GPU timings and `results.json`.
+
 ## Phase 8 · Run Buddy in a live window
 
 ~~~powershell

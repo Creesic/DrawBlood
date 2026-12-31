@@ -112,10 +112,11 @@ struct Vulkan {
         VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VK(vkCreateFence(device,&fc,nullptr,&fence));
         acquired=semaphore();
-        VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,16},{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,4},
+        VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,32},{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,12},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,2},
             {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,16},{VK_DESCRIPTOR_TYPE_SAMPLER,16}};
         VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dp.maxSets=24; dp.poolSizeCount=4; dp.pPoolSizes=sizes;
+        dp.maxSets=32; dp.poolSizeCount=5; dp.pPoolSizes=sizes;
         VK(vkCreateDescriptorPool(device,&dp,nullptr,&descriptors));
         VkSamplerCreateInfo samp{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         samp.magFilter=samp.minFilter=VK_FILTER_LINEAR;
@@ -144,15 +145,17 @@ struct Vulkan {
         throw std::runtime_error("No compatible Vulkan memory");
     }
 
-    Buffer buffer(size_t size,VkBufferUsageFlags usage) {
+    Buffer buffer(size_t size,VkBufferUsageFlags usage,bool local=false) {
         Buffer b;
         VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         ci.size=size; ci.usage=usage;
         VK(vkCreateBuffer(device,&ci,nullptr,&b.handle));
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(device,b.handle,&req);
-        b.mem=allocate(req,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        b.mem=allocate(req,local ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT :
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         VK(vkBindBufferMemory(device,b.handle,b.mem,0));
+        if (local) return b;
         void* mapped;
         VK(vkMapMemory(device,b.mem,0,size,0,&mapped));
         b.data=static_cast<uint8_t*>(mapped);

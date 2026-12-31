@@ -1,0 +1,10 @@
+namespace kernels
+
+// Sample two adjacent local affine poses, including the blink channel.
+/// @gpu(compute, workgroup: 64)
+pub fn buddy_keyframe(i: u32, a: [simd<f32, 4>], b: [simd<f32, 4>],
+                      mut local: [simd<f32, 4>], count: u32, alpha: f32) {
+    if i < count {
+        local[i] = a[i] + (b[i] - a[i]) * std.simd.f32x4.splat(alpha)
+    }
+}

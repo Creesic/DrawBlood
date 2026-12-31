@@ -1,0 +1,117 @@
+namespace blood.gpu
+
+// Dense float4 blend, indexed affine composition and four-weight skinning.
+// Row sizes are part of the host contract. Every indirect lookup is bounded.
+priv fn row_index(k: Kernel, e: std.meta.Expr, width: u32, x: FloatInputs,
+                  mut f: bnaga.Function) -> bnaga.ExprId fails { Problem } {
+    if k.def.exprs[e.id] is .Binary { op: .Add, lhs, rhs }
+        && k.def.exprs[lhs.id] is .Binary { op: .Mul, lhs: lane, rhs: stride }
+        && arg_is(k, lane, 0)
+        && k.def.exprs[stride.id] is .Lit { lit: .U32 { value: n } } && n == width
+        && k.def.exprs[rhs.id] is .Lit { lit: .U32 { value: col } } && col < width {
+        let start = f.exprs.push(.Binary { op: .Multiply, left: x.index, right: x.lanes[width.to_u64()] }, span(k, lhs))
+        return f.exprs.push(.Binary { op: .Add, left: start, right: x.lanes[col.to_u64()] }, span(k, e))
+    }
+    fail problem(k, e, "expected bounded animation row")
+}
+
+priv fn animation_load(k: Kernel, e: std.meta.Expr, base: std.meta.Expr, index: std.meta.Expr,
+                       x: FloatInputs, mut f: bnaga.Function) -> bnaga.ExprId fails { Problem } {
+    let s = span(k, e)
+    let src = x.input
+    let at = x.index
+    if x.extra is .Blend {
+        if !arg_is(k, index, 0) || !(arg_is(k, base, 1) || arg_is(k, base, 2)) {
+            fail problem(k, e, "expected guarded keyframe read")
+        }
+        if arg_is(k, base, 2) { src = x.aux }
+    } else if x.extra is .Skin && arg_is(k, base, 1) {
+        at = row_index(k, index, 3, x, mut f)?
+    } else {
+        let skin = x.extra is .Skin
+        if !arg_is(k, base, if skin { 3 } else { 1 }) { fail problem(k, base, "expected animation table") }
+        if skin { src = x.table ?? fail problem(k, base, "missing palette") }
+        if skin && k.def.exprs[index.id] is .Lit { lit: .U32 { value: 579 } } {
+            at = x.lanes[13]
+        } else if k.def.exprs[index.id] is .Binary { op: .Rem, lhs, rhs }
+            && k.def.exprs[lhs.id] is .Index { base: ids, index: row } && arg_is(k, ids, 2)
+            && k.def.exprs[rhs.id] is .Lit { lit: .U32 { value: 582 } } {
+            let offset = row_index(k, row, if skin { 12 } else { 4 }, x, mut f)?
+            let ptr = f.exprs.push(.Access { base: x.aux, index: offset }, span(k, lhs))
+            let id = f.exprs.push(.Load { pointer: ptr }, span(k, lhs))
+            at = f.exprs.push(.Binary { op: .Modulo, left: id, right: x.lanes[14] }, span(k, index))
+        } else { fail problem(k, index, "expected palette index modulo 582") }
+    }
+    let pointer = f.exprs.push(.Access { base: src, index: at }, s)
+    f.exprs.push(.Load { pointer }, s)
+}
+
+priv fn lower_animation(p: Program, k: Kernel, func: blood.DefFn) -> bnaga.Module fails { Problem } {
+    let n = func.params.len()
+    if n > 7 || !(k.def.types[func.ret.id] is .Unit) { fail problem(k, func.body, "invalid animation signature") }
+    let extra = if n == 5 { Extra.Compose } else if n == 6 { Extra.Blend } else { Extra.Skin }
+    let out = if n == 7 { 4u32 } else { 3u32 }
+    for j in 0..n {
+        let param = func.params[j]
+        let ty = match param.binder {
+            .Mut { ty } if j == out.to_u64() => ty
+            .View { ty } if j != out.to_u64() => ty
+            _ => fail problem(k, func.body, "expected one mutable animation output")
+        }
+        let t = k.def.types[ty.id]
+        if param.default.is_some() { fail problem(k, func.body, "unexpected default") }
+        if (j == 0 || j.to_u32() == out+1) && t is .Scalar { kind: .U32 } { continue }
+        if j.to_u32() == out+2 && t is .Scalar { kind: .F32 } { continue }
+        if j > 0 && j.to_u32() <= out && t is .Slice { elem } {
+            let inner = k.def.types[elem.id]
+            if j == 2 && n != 6 {
+                if inner is .Scalar { kind: .U32 } { continue }
+            } else if inner is .Simd { lane: .F32, width: 4 } { continue }
+        }
+        fail problem(k, func.body, "invalid animation parameter")
+    }
+    let branch = single(k, func.body)?
+    let .If { cond, then_branch, else_branch } = k.def.exprs[branch.id] else { fail problem(k, branch, "missing animation guard") }
+    if !(k.def.exprs[cond.id] is .Binary { op: .Lt, lhs, rhs } && arg_is(k, lhs, 0) && arg_is(k, rhs, out+1))
+        || !(k.def.exprs[else_branch.id] is .Lit { lit: .Unit }) { fail problem(k, cond, "expected id < count") }
+    let store = single(k, then_branch)?
+    let .Assign { place, value } = k.def.exprs[store.id] else { fail problem(k, store, "expected animation store") }
+    if indexed(k, place)? != out { fail problem(k, place, "invalid animation destination") }
+
+    let m = bnaga.Module {}
+    let f = bnaga.Function {}
+    let s = bnaga.Span {}
+    let (gid, params) = parameters(mut m, mut f)
+    let vec4 = m.types.insert(.None, .Vector { size: .Quad, scalar: bnaga.F32 }, s)
+    let word = m.types.insert(.None, .Scalar(bnaga.U32), s)
+    let vectors = m.types.insert(.None, .Array { base: vec4, size: .Dynamic, stride: 16 }, s)
+    let ids = m.types.insert(.None, .Array { base: word, size: .Dynamic, stride: 4 }, s)
+    let read = bnaga.AddressSpace.Storage { access: bnaga.ACCESS_LOAD }
+    let input = resource(mut m, mut f, "source", vectors, read)
+    let aux = resource(mut m, mut f, "aux", if n == 6 { vectors } else { ids }, read)
+    let table: Option<bnaga.ExprId> = if n == 7 { .Some(resource(mut m, mut f, "palette", vectors, read)) } else { .None }
+    let output = resource(mut m, mut f, "result", vectors, .Storage { access: bnaga.ACCESS_LOAD | bnaga.ACCESS_STORE })
+    let uniform = resource(mut m, mut f, "params", params, .Uniform)
+    let zero = f.exprs.push(.Literal(.F32(0.0f32)), s)
+    let literals = float_literals(p, zero, mut f)
+    let lanes: Vec<bnaga.ExprId> = []
+    for j in 0..13u32 { lanes.push(f.exprs.push(.Literal(.U32(j)), s)) }
+    lanes.push(f.exprs.push(.Literal(.U32(579)), s))
+    lanes.push(f.exprs.push(.Literal(.U32(582)), s))
+    let index = f.exprs.push(.AccessIndex { base: gid, index: 0 }, s)
+    let field = f.exprs.push(.AccessIndex { base: uniform, index: 0 }, s)
+    let count = f.exprs.push(.Load { pointer: field }, s)
+    let active = f.exprs.push(.Binary { op: .Less, left: index, right: count }, span(k, cond))
+    let dst = f.exprs.push(.Access { base: output, index }, span(k, place))
+    let dt = if n >= 6 {
+        let ptr = f.exprs.push(.AccessIndex { base: uniform, index: 1 }, s)
+        f.exprs.push(.Load { pointer: ptr }, s)
+    } else { zero }
+    let inputs = FloatInputs { index, input, dt, zero, vec4, record: vec4, literals, aux, extra, count, lanes, table }
+    let result = expression(p, inputs, Frame { item: p.items.len()-1 }, value, mut f)?
+    let accept = block(mut f.body, [.Emit { start: dst.ix, end: f.exprs.items.len().to_u32() },
+                                   .Store { pointer: dst, value: result }])
+    let root = block(mut f.body, [.Emit { start: index.ix, end: active.ix+1 },
+        .If { condition: active, accept, reject: bnaga.Run {} }, .Return { value: .None }])
+    finish(move m, move f, root, p.names[p.items.len()-1])
+}
