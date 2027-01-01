@@ -2,6 +2,7 @@ namespace blood.gpu
 
 priv struct FloatInputs {
     table: Option<bnaga.ExprId> = .None
+    texels: Option<Texels> = .None
     index: bnaga.ExprId, input: bnaga.ExprId, dt: bnaga.ExprId, zero: bnaga.ExprId
     vec4: bnaga.TypeId, record: bnaga.TypeId
     literals: Map<u32, bnaga.ExprId>
@@ -33,6 +34,7 @@ priv struct Frame {
     item: u64
     args: Vec<bnaga.ExprId> = []
     locals: Map<str, bnaga.ExprId> = Map.new()
+    vars: Map<str, bnaga.ExprId> = Map.new()
 }
 
 priv fn field_number(k: Kernel, e: std.meta.Expr, name: str) -> u32 fails { Problem } {
@@ -47,6 +49,7 @@ priv fn expression(p: Program, inputs: FloatInputs, frame: Frame, e: std.meta.Ex
                    mut f: bnaga.Function) -> bnaga.ExprId fails { Problem } {
     let k = p.items[frame.item]
     let s = span(k, e)
+    if inputs.texels is .Some(t) && texel_expression(p, inputs, t, frame, e, mut f)? is .Some(id) { return id }
     match k.def.exprs[e.id] {
         .Block { .. } => expression(p, inputs, frame, single(k, e)?, mut f)?
         .Param { index } => {

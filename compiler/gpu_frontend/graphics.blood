@@ -138,8 +138,8 @@ priv fn lower_graphics(p: Program) -> bnaga.Module fails { Problem } {
 pub fn compile_graphics(stage: bnaga.ShaderStage) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     try {
         let p = load_program(false, stage)?
-        let m = lower_graphics(p)?
-        let uses: Vec<u8> = if p.sampled { [bnaga.USE_READ, bnaga.USE_READ] }
+        let m = if p.texels { lower_texels(p)? } else { lower_graphics(p)? }
+        let uses: Vec<u8> = if p.sampled || p.texels { [bnaga.USE_READ, bnaga.USE_READ] }
             else if stage is .Vertex && m.globals.len() == 1 { [bnaga.USE_READ] } else { [] }
         validate_and_emit(m, uses)
     } catch { e => refuse("kernel.blood byte ${e.at}: ${e.why}") }

@@ -1,0 +1,12 @@
+/// @gpu(fragment)
+@overflow(wrap)
+pub fn shrink(room: [simd<f32, 4>; 14]) -> simd<f32, 4> {
+    let k = std.f32.to_bits(std.simd.f32x4.lane(room[10u32], 0u64))
+    let x = std.f32.to_u32(std.simd.f32x4.lane(position(), 0u64)) * k
+    let y = std.f32.to_u32(std.simd.f32x4.lane(position(), 1u64)) * k
+    let sum = std.simd.f32x4.splat(0.0f32)
+    for i in 0u32..k * k {
+        sum = sum + texel(6u32, x + i % k, y + i / k)
+    }
+    sum / std.simd.f32x4.splat(std.u32.to_f32(k * k))
+}

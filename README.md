@@ -27,14 +27,14 @@ for indirect calls before allowing that configuration. The optional
 Caramel GPU voice backend requires the regular build.
 
 The local Buddy adapter loads the Blood scene pipelines even when a
-splat character is selected. The full bundle contains 36 entry points
-in 26 SPIR-V modules. The active avatar determines which passes run.
+splat character is selected. The full bundle contains 37 entry points
+in 27 SPIR-V modules. The active avatar determines which passes run.
 
 | Stage | Entries |
 | --- | ---: |
 | VRM morphing and skinning | 2 |
 | Mesh materials and scene geometry | 4 |
-| Gaussian splats | 7 |
+| Gaussian splats | 8 |
 | Flesh Field | 12 |
 | Adaptive surface, contact and refinement | 11 |
 
@@ -69,13 +69,15 @@ and prefers `assets/phalia.splats` when both files exist. The launcher
 stages both locally and keeps the Phase 13 settings and logs separate.
 With no switches it builds and opens Buddy. Use the tray menu to exit.
 
-Seven Blood entry points in `kernels/buddy/splats` run on the app's wgpu
+Eight Blood entry points in `kernels/buddy/splats` run on the app's wgpu
 DX12 device alongside the 12 Flesh Field passes.
 
 | Entry | Role |
 | --- | --- |
-| `place` | Decode packed positions and axes, apply joint and tissue motion, and repack the deformed splats |
-| `disc`, `deep` | Project the enclosing triangles and render shadow and camera depth |
+| `place` | Decode packed positions and axes, apply joint and tissue motion, repack the deformed splats, and find the nearest shadow and camera depth per pixel |
+| `settle` | Copy both depth maps into the depth attachments |
+| `disc` | Project the enclosing triangles for the color pass |
+| `deep` | Depth by triangles. Loaded, but not drawn when the bundle has `settle` |
 | `share` | Accumulate Gaussian-weighted color, normals, depth and material properties |
 | `all`, `light`, `shrink` | Draw fullscreen triangles, resolve lighting and occlusion, and downsample into the desktop surface |
 
@@ -83,7 +85,7 @@ DX12 device alongside the 12 Flesh Field passes.
 and geometry helpers. It validates SPIR-V, checks reflected bindings and
 stage interfaces, and writes the module hashes to `splats.json`. The
 launcher points `BUDDY_DRAWBLOOD_SPLATS` at the staged modules. Check
-the log for the adapter, seven stage names, increasing presentation
+the log for the adapter, eight stage names, increasing presentation
 counts and `soft=true`. The desktop uses full density and renders at
 twice the output resolution on each axis.
 
@@ -311,6 +313,15 @@ and requires over 99% coverage of the framebuffer. Textured colors must
 match exactly. Interpolated colors allow one UNORM step and depth allows
 an absolute error of 1e-6. The suite checks stage diagnostics, shader
 reflection, synchronization validation and all untouched buffer bytes.
+
+A [second prelude](kernels/render/texel.blood) exposes the pixel position
+and exact texel reads. A fragment entry that uses it takes one fixed array
+of uniform float4 rows at binding 0 and names one texture binding in its
+`texel` calls. It may sum texels over one u32 range loop, and needs
+`@overflow(wrap)`. This is enough for [shrink](kernels/buddy/shrink.blood),
+Buddy's downsampling pass. The [test](tools/shrink_test.py) holds the module
+to the same interface check as the hand-built one. The desktop launchers
+still use the hand-built `shrink`.
 
 ## Phase 6 · Workgroup reductions and atomics
 

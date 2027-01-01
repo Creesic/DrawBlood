@@ -41,6 +41,7 @@ fn graphics(name:str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     if name == "disc" { g.disc() }
     else if name == "share" || name == "deep" { g.accumulate(name == "deep") }
     else if name == "all" { g.fullscreen() }
+    else if name == "settle" { g.settle() }
     else if name == "light" { g.illuminate() }
     else { g.shrink() }
     let root = g.take(0)
@@ -64,9 +65,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     g.code.push(.Return { value:.None })
     let root = g.take(0)
     let placed = finish(move g.m,move g.f,root,"place")
-    let status = emit_pass(move placed,64,[bnaga.ResourceBinding { group:0,binding:4 }])
+    let status = emit_pass(move placed,64,[bnaga.ResourceBinding { group:0,binding:4 },bnaga.ResourceBinding { group:0,binding:10 }])
     if status != 0 { return status }
-    for name in ["disc","deep","share","all","shrink","light"] {
+    for name in ["disc","deep","share","all","shrink","light","settle"] {
         let result = graphics(name)
         if result != 0 { return result }
     }

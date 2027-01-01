@@ -11,13 +11,14 @@ from verify import require
 
 # Binding numbers match Splats::encode. Dynamic storage has no fixed prefix.
 STAGES = {
-    "place": ("comp", {0: 112, 7: 848}, [1, 2, 3, 4, 5, 6, 8], []),
+    "place": ("comp", {0: 112, 7: 848, 9: 512}, [1, 2, 3, 4, 5, 6, 8, 10], []),
     "disc": ("vert", {0: 144}, [1], []),
     "deep": ("frag", {}, [], []),
     "share": ("frag", {}, [], []),
     "all": ("vert", {}, [], []),
     "light": ("frag", {0: 224}, [], [1, 2, 3, 4]),
     "shrink": ("frag", {0: 224}, [], [6]),
+    "settle": ("frag", {0: 96}, [1], []),
 }
 DISC = ["vec2", "vec3", "vec3", "float", "float", "uint"]
 

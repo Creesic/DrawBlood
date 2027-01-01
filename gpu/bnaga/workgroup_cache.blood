@@ -1,0 +1,28 @@
+namespace drawblood
+
+// A scratch array lives for one workgroup and occupies no host binding.
+// The enclosing pass validation checks the array layout and uniform flow.
+fn workgroup_array(mut m: bnaga.Module, mut f: bnaga.Function, move name: str,
+                   base: bnaga.TypeId, count: u32, stride: u32) -> bnaga.ExprId {
+    let site = bnaga.Span {}
+    let ty = m.types.insert(.None, .Array { base, size: .Constant(count), stride }, site)
+    let ix = m.globals.len().to_u32()
+    m.globals.push(bnaga.GlobalVariable {
+        name: .Some(name), space: .WorkGroup, ty, binding: .None, init: .None, memory: 0,
+    })
+    f.exprs.push(.GlobalVariable(bnaga.GlobalId { ix }), site)
+}
+
+fn workgroup_id(mut m: bnaga.Module, mut f: bnaga.Function) -> bnaga.ExprId {
+    let site = bnaga.Span {}
+    let ty = m.types.insert(.None, .Vector { size: .Tri, scalar: bnaga.U32 }, site)
+    let ix = f.arguments.len().to_u32()
+    f.arguments.push(bnaga.FunctionArgument {
+        name: .Some("group"), ty, binding: .Some(.BuiltIn(.WorkGroupId)),
+    })
+    f.exprs.push(.FunctionArgument(ix), site)
+}
+
+fn workgroup_barrier() -> bnaga.Stmt {
+    .ControlBarrier(bnaga.BARRIER_WORK_GROUP)
+}

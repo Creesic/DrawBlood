@@ -1,0 +1,248 @@
+namespace blood.gpu
+
+// A fragment pass that folds texels over one bounded range. Binding 0 holds
+// the uniform rows. The texel calls name the binding of the only texture.
+priv struct Texels {
+    words: Map<u32, bnaga.ExprId>
+    zero: bnaga.ExprId, one: bnaga.ExprId
+    position: bnaga.ExprId, image: bnaga.ExprId, room: bnaga.ExprId
+    word: bnaga.TypeId, pair: bnaga.TypeId
+}
+
+priv struct Code { stmts: Vec<bnaga.Stmt> = [], mark: u32 }
+
+priv fn flush(mut c: Code, f: bnaga.Function) {
+    let end = f.exprs.items.len().to_u32()
+    if end > c.mark { c.stmts.push(.Emit { start: c.mark, end }) }
+    c.mark = end
+}
+
+priv fn store(mut c: Code, f: bnaga.Function, pointer: bnaga.ExprId, value: bnaga.ExprId) {
+    flush(mut c, f)
+    c.stmts.push(.Store { pointer, value })
+}
+
+// Variable handles are in scope from function entry, so no Emit may cover one.
+priv fn variable(mut c: Code, mut f: bnaga.Function, ty: bnaga.TypeId, value: bnaga.ExprId) -> bnaga.ExprId {
+    flush(mut c, f)
+    let ix = f.locals.len().to_u32()
+    f.locals.push(bnaga.LocalVariable { name: .None, ty, init: .None })
+    let pointer = f.exprs.push(.LocalVariable(bnaga.LocalId { ix }), bnaga.Span {})
+    c.mark = f.exprs.items.len().to_u32()
+    store(mut c, f, pointer, value)
+    pointer
+}
+
+priv fn uniform_rows(k: Kernel) -> u32 fails { Problem } {
+    let .Fn { func } = k.def.kind else { fail Problem { at: 0, why: "expected graphics function" } }
+    if func.params.len() == 1 && func.params[0].binder is .View { ty } && !func.params[0].default.is_some()
+        && k.def.types[ty.id] is .Array { len, elem } && len > 0
+        && k.def.types[elem.id] is .Simd { lane: .F32, width: 4 } { return len }
+    fail problem(k, func.body, "expected one fixed array of uniform float4 rows")
+}
+
+priv fn uniform_row(k: Kernel, e: std.meta.Expr, index: std.meta.Expr, t: Texels,
+                    mut f: bnaga.Function) -> bnaga.ExprId fails { Problem } {
+    let .Lit { lit: .U32 { value: row } } = k.def.exprs[index.id] else {
+        fail problem(k, index, "expected a constant uniform row")
+    }
+    if row >= uniform_rows(k)? { fail problem(k, index, "uniform row out of range") }
+    let base = f.exprs.push(.AccessIndex { base: t.room, index: row }, span(k, e))
+    f.exprs.push(.Load { pointer: base }, span(k, e))
+}
+
+priv fn texture_slot(p: Program) -> u32 fails { Problem } {
+    let k = p.items[p.items.len() - 1]
+    let found: Option<u32> = .None
+    for j in 0..k.def.exprs.len() {
+        let e = std.meta.Expr { id: j }
+        if k.def.exprs[j] is .Call { callee, args, .. } && target(k, callee, e)? == 4 {
+            let .Lit { lit: .U32 { value } } = k.def.exprs[args[0].value.id] else {
+                fail problem(k, e, "expected a constant texture binding")
+            }
+            if value == 0 { fail problem(k, e, "binding 0 is the uniform") }
+            if found is .Some(n) && n != value { fail problem(k, e, "expected one texture") }
+            found = .Some(value)
+        }
+    }
+    found ?? fail problem(k, std.meta.Expr { id: 0 }, "expected a texel read")
+}
+
+priv fn assigned(k: Kernel, name: str) -> bool {
+    for e in k.def.exprs {
+        if e is .Assign { place, .. } && k.def.exprs[place.id] is .Local { name: other } && other == name { return true }
+    }
+    false
+}
+
+// Vulkan leaves the precision of a float remainder open. Only u32 may use it.
+priv fn is_word(f: bnaga.Function, t: Texels, id: bnaga.ExprId) -> bool {
+    match f.exprs.get(id) {
+        .Literal(.U32(_)) => true
+        .As { target, .. } => target == bnaga.U32
+        .Bitcast { ty, .. } => ty == t.word
+        .Binary { left, .. } => is_word(f, t, left)
+        .Load { pointer } => f.exprs.get(pointer) is .LocalVariable(v) && f.locals[v.ix.to_u64()].ty == t.word
+        _ => false
+    }
+}
+
+// The operations only this pass may use. None leaves the rest to `expression`.
+priv fn texel_expression(p: Program, x: FloatInputs, t: Texels, frame: Frame, e: std.meta.Expr,
+                         mut f: bnaga.Function) -> Option<bnaga.ExprId> fails { Problem } {
+    let k = p.items[frame.item]
+    let s = span(k, e)
+    match k.def.exprs[e.id] {
+        .Local { name } => {
+            let .Some(pointer) = (try frame.vars.get(name)).ok() else { return .None }
+            .Some(f.exprs.push(.Load { pointer }, s))
+        }
+        .Index { base, index } if arg_is(k, base, 0) => .Some(uniform_row(k, e, index, t, mut f)?)
+        .Lit { lit: .U32 { value } } => {
+            let .Some(id) = (try t.words.get(value)).ok() else { fail problem(k, e, "missing u32 literal") }
+            .Some(id)
+        }
+        .Binary { op: .Rem, lhs, rhs } => {
+            let left = expression(p, x, frame, lhs, mut f)?
+            let right = expression(p, x, frame, rhs, mut f)?
+            if !is_word(f, t, left) { fail problem(k, e, "expected u32 remainder") }
+            .Some(f.exprs.push(.Binary { op: .Modulo, left, right }, s))
+        }
+        .Call { callee, args, has_member: false, .. } => {
+            let id = target(k, callee, e)?
+            if id == 3 { return .Some(t.position) }
+            if id == 4 {
+                let across = expression(p, x, frame, args[1].value, mut f)?
+                let down = expression(p, x, frame, args[2].value, mut f)?
+                let components = f.exprs.list([across, down])
+                let coordinate = f.exprs.push(.Compose { ty: t.pair, components }, s)
+                return .Some(f.exprs.push(.ImageLoad {
+                    image: t.image, coordinate, array_index: .None, sample: .None, level: .Some(t.zero),
+                }, s))
+            }
+            if id < TO_BITS || id > TO_F32 { return .None }
+            let value = expression(p, x, frame, args[0].value, mut f)?
+            if id == TO_BITS { return .Some(f.exprs.push(.Bitcast { expr: value, ty: t.word }, s)) }
+            .Some(f.exprs.push(.As { expr: value, target: if id == TO_F32 { bnaga.F32 } else { bnaga.U32 } }, s))
+        }
+        _ => .None
+    }
+}
+
+// The range bounds are evaluated once, so the loop always ends.
+priv fn range_loop(p: Program, x: FloatInputs, t: Texels, frame: Frame, e: std.meta.Expr,
+                   mut c: Code, mut f: bnaga.Function) fails { Problem } {
+    let k = p.items[frame.item]
+    let .For { each } = k.def.exprs[e.id] else { fail problem(k, e, "expected a u32 range loop") }
+    let .Range { start, end } = each.source else { fail problem(k, e, "expected a u32 range loop") }
+    let .Bind { name } = k.def.pats[each.binder.id] else { fail problem(k, e, "expected a named loop index") }
+    if each.else_body.is_some() || !(k.def.types[each.ty.id] is .Scalar { kind: .U32 }) {
+        fail problem(k, e, "expected a u32 range loop")
+    }
+    let update = single(k, each.body)?
+    let .Assign { place, value } = k.def.exprs[update.id] else { fail problem(k, update, "expected an accumulator update") }
+    let .Local { name: sum } = k.def.exprs[place.id] else { fail problem(k, place, "expected an accumulator update") }
+    let .Some(pointer) = (try frame.vars.get(sum)).ok() else { fail problem(k, place, "expected an accumulator update") }
+
+    let first = expression(p, x, frame, start, mut f)?
+    let last = expression(p, x, frame, end, mut f)?
+    let cursor = variable(mut c, mut f, t.word, first)
+    let inner = Code { mark: c.mark }
+    let i = f.exprs.push(.Load { pointer: cursor }, span(k, e))
+    let condition = f.exprs.push(.Binary { op: .GreaterEqual, left: i, right: last }, span(k, e))
+    flush(mut inner, f)
+    let accept = block(mut f.body, [.Break])
+    inner.stmts.push(.If { condition, accept, reject: bnaga.Run {} })
+    let step = frame.clone()
+    step.locals.insert(name.clone(), i)
+    let result = expression(p, x, step, value, mut f)?
+    store(mut inner, f, pointer, result)
+    let next = f.exprs.push(.Binary { op: .Add, left: i, right: t.one }, span(k, e))
+    store(mut inner, f, cursor, next)
+    let body = block(mut f.body, inner.stmts)
+    c.stmts.push(.Loop { body, continuing: bnaga.Run {}, break_if: .None })
+    c.mark = inner.mark
+}
+
+priv fn texel_body(p: Program, x: FloatInputs, t: Texels, frame: Frame, e: std.meta.Expr,
+                   mut c: Code, mut f: bnaga.Function) -> bnaga.ExprId fails { Problem } {
+    let k = p.items[frame.item]
+    match k.def.exprs[e.id] {
+        .Let { ty, value, name, body } => {
+            let id = expression(p, x, frame, value, mut f)?
+            let inner = frame.clone()
+            if assigned(k, name) {
+                if !(k.def.types[ty.id] is .Simd { lane: .F32, width: 4 }) {
+                    fail problem(k, value, "expected a float4 accumulator")
+                }
+                inner.vars.insert(name.clone(), variable(mut c, mut f, x.vec4, id))
+            } else { inner.locals.insert(name.clone(), id) }
+            texel_body(p, x, t, inner, body, mut c, mut f)?
+        }
+        .Block { stmts, has_tail, tail } => {
+            for stmt in stmts { range_loop(p, x, t, frame, stmt, mut c, mut f)? }
+            if !has_tail { fail problem(k, e, "expected a color") }
+            texel_body(p, x, t, frame, tail, mut c, mut f)?
+        }
+        _ => expression(p, x, frame, e, mut f)?
+    }
+}
+
+priv fn lower_texels(p: Program) -> bnaga.Module fails { Problem } {
+    let last = p.items.len() - 1
+    let k = p.items[last]
+    let .Fn { func } = k.def.kind else { fail Problem { at: 0, why: "expected graphics function" } }
+    let rows = uniform_rows(k)?
+    if !(k.def.types[func.ret.id] is .Simd { lane: .F32, width: 4 }) { fail problem(k, func.body, "expected float4 color") }
+    if !(func.overflow is .Wrap) { fail problem(k, func.body, "explicit @overflow(wrap) required") }
+    let slot = texture_slot(p)?
+
+    let m = bnaga.Module {}
+    let f = bnaga.Function {}
+    let s = bnaga.Span {}
+    let word = m.types.insert(.None, .Scalar(bnaga.U32), s)
+    let vec4 = m.types.insert(.None, .Vector { size: .Quad, scalar: bnaga.F32 }, s)
+    let pair = m.types.insert(.None, .Vector { size: .Bi, scalar: bnaga.U32 }, s)
+    let table = m.types.insert(.None, .Array { base: vec4, size: .Constant(rows), stride: 16 }, s)
+    let texture = m.types.insert(.None, .Image {
+        dim: .D2, arrayed: false, class: .Sampled { kind: .Float, multi: false },
+    }, s)
+    f.arguments.push(bnaga.FunctionArgument {
+        name: .None, ty: vec4, binding: .Some(.BuiltIn(.Position { invariant: false })),
+    })
+    f.result = .Some(bnaga.FunctionResult { ty: vec4, binding: location(0, false) })
+    let position = f.exprs.push(.FunctionArgument(0), s)
+    let room = resource(mut m, mut f, "room", table, .Uniform)
+    let image = resource(mut m, mut f, "texels", texture, .Handle)
+    m.globals[1].binding = .Some(bnaga.ResourceBinding { group: 0, binding: slot })
+    let zero = f.exprs.push(.Literal(.F32(0.0f32)), s)
+    let literals = float_literals(p, zero, mut f)
+    let words: Map<u32, bnaga.ExprId> = Map.new()
+    let none = f.exprs.push(.Literal(.U32(0)), s)
+    let one = f.exprs.push(.Literal(.U32(1)), s)
+    words.insert(0, none)
+    words.insert(1, one)
+    for e in k.def.exprs {
+        if e is .Lit { lit: .U32 { value } } && !(try words.get(value)).ok().is_some() {
+            words.insert(value, f.exprs.push(.Literal(.U32(value)), s))
+        }
+    }
+    let t = Texels { words, zero: none, one, position, image, room, word, pair }
+    let inputs = FloatInputs {
+        zero, vec4, record: vec4, literals, input: zero, aux: zero,
+        dt: zero, index: zero, count: zero, lanes: [], extra: .None,
+        texels: .Some(t.clone()),
+    }
+    let code = Code { mark: f.exprs.items.len().to_u32() }
+    let color = texel_body(p, inputs, t, Frame { item: last }, func.body, mut code, mut f)?
+    flush(mut code, f)
+    code.stmts.push(.Return { value: .Some(color) })
+    f.body.root = block(mut f.body, code.stmts)
+    m.entry_points.push(bnaga.EntryPoint {
+        name: p.names[last].clone(), stage: .Fragment, function: f,
+        workgroup_size: bnaga.WorkgroupSize { x: 0, y: 0, z: 0 },
+        early_depth_test: .None, workgroup_overrides: .None, mesh_info: .None,
+        task_payload: .None, incoming_ray_payload: .None,
+    })
+    m
+}

@@ -103,7 +103,7 @@ if (!$LaunchOnly) {
             if ($LASTEXITCODE) { throw 'Blood splat compilation or validation failed.' }
             $shaders = $out
             if (!$Graphics) { $meshFiles = @() }
-            $meshFiles += 'splats.json','place.spv','disc.spv','deep.spv','share.spv','all.spv','light.spv','shrink.spv'
+            $meshFiles += 'splats.json','place.spv','disc.spv','deep.spv','share.spv','all.spv','light.spv','shrink.spv','settle.spv'
         }
         $flags = @()
         if ($BloodOnly) {
