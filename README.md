@@ -312,6 +312,15 @@ match exactly. Interpolated colors allow one UNORM step and depth allows
 an absolute error of 1e-6. The suite checks stage diagnostics, shader
 reflection, synchronization validation and all untouched buffer bytes.
 
+A [second prelude](kernels/render/texel.blood) exposes the pixel position
+and exact texel reads. A fragment entry that uses it takes one fixed array
+of uniform float4 rows at binding 0 and names one texture binding in its
+`texel` calls. It may sum texels over one u32 range loop, and needs
+`@overflow(wrap)`. This is enough for [shrink](kernels/buddy/shrink.blood),
+Buddy's downsampling pass. The [test](tools/shrink_test.py) holds the module
+to the same interface check as the hand-built one. The desktop launchers
+still use the hand-built `shrink`.
+
 ## Phase 6 · Workgroup reductions and atomics
 
 ~~~powershell

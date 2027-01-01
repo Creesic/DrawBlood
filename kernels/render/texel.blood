@@ -1,0 +1,6 @@
+namespace kernels
+
+// Fragment intrinsics. These bodies only let the stock checker type-check the
+// entry. The GPU supplies the pixel position and the texture at `binding`.
+fn position() -> simd<f32, 4> { std.simd.f32x4.splat(0.0f32) }
+fn texel(binding: u32, x: u32, y: u32) -> simd<f32, 4> { std.simd.f32x4.splat(0.0f32) }

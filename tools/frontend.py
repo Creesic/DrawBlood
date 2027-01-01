@@ -14,6 +14,7 @@ FRONTEND = ROOT / "compiler/gpu_frontend"
 WRITERS = ROOT / "gpu/bnaga"
 GROUP_OPS = ROOT / "kernels/workgroup/ops.blood"
 TEXTURE_OPS = ROOT / "kernels/render/texture.blood"
+TEXEL_OPS = ROOT / "kernels/render/texel.blood"
 BUILD = Path(os.environ["XR_BUILD_DIR"])
 
 
@@ -65,7 +66,8 @@ def stage_compiler(base):
     shutil.copytree(FRONTEND, adapter)
     (adapter / "ops.blood").write_text(
         "namespace blood.gpu\nconst GROUP_OPS: str = " + json.dumps(GROUP_OPS.read_text()) +
-        "\nconst TEXTURE_OPS: str = " + json.dumps(TEXTURE_OPS.read_text()) + "\n")
+        "\nconst TEXTURE_OPS: str = " + json.dumps(TEXTURE_OPS.read_text()) +
+        "\nconst TEXEL_OPS: str = " + json.dumps(TEXEL_OPS.read_text()) + "\n")
     # Preserve the exact intrinsic signatures and their order in the adapter's
     # closed symbol table. Only declarations from the locked std are trusted.
     simd = (SOURCE / "std/simd.blood").read_text(encoding="utf8").splitlines()
@@ -82,7 +84,7 @@ def stage_compiler(base):
 
 def compiler():
     prepare(["spv"])
-    sources = [Path(__file__), ROOT / "tools/probe.py", ROOT / "toolchain.lock.json", GROUP_OPS, TEXTURE_OPS,
+    sources = [Path(__file__), ROOT / "tools/probe.py", ROOT / "toolchain.lock.json", GROUP_OPS, TEXTURE_OPS, TEXEL_OPS,
                WRITERS / "common.blood", WRITERS / "spv.blood", *sorted(FRONTEND.glob("*.blood")),
                *sorted((ROOT / "tests/tripwire").glob("*.blood"))]
     key = hashlib.sha256("".join(sha(p) for p in sources).encode()).hexdigest()

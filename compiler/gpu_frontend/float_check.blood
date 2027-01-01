@@ -8,7 +8,14 @@ priv struct Program {
     particle: Option<u64> = .None
     stage: bnaga.ShaderStage = .Compute
     sampled: bool = false
+    texels: bool = false
 }
+
+// Symbol numbers of the scalar intrinsics, counting down from sqrt.
+const TO_F32: u64 = 0xffff_fffe
+const TO_BITS: u64 = 0xffff_fffc
+const SQRT: str = "namespace std;\npub fn std.f32.sqrt(x: f32) -> f32 = @intrinsic(\"f32_sqrt\");\n"
+const CASTS: str = "pub fn std.u32.to_f32(x: u32) -> f32 = @intrinsic(\"cast\");\npub fn std.f32.to_u32(x: f32) -> u32 = @intrinsic(\"cast\");\npub fn std.f32.to_bits(x: f32) -> u32 = @intrinsic(\"bitcast\");\n"
 
 priv fn bind_gpu(mut names: blood.Names, name: str, index: u64) -> blood.Hash {
     let h = blood.Hash { a: index + 1, b: 0, c: 0, d: 0 }
@@ -27,13 +34,22 @@ priv fn resolve_program(source: str, cooperative: bool, stage: bnaga.ShaderStage
         fail Problem { at: 0, why: "expected the fixed workgroup prelude and one entry" }
     }
     let entry = tree.items[last]
+    let texels = source.starts_with(TEXEL_OPS)
+    if texels && !(stage is .Fragment) {
+        fail Problem { at: entry.head, why: "texel reads require a fragment stage" }
+    }
+    if texels && last != 2 {
+        fail Problem { at: entry.head, why: "expected the fixed texel prelude and one entry" }
+    }
+    let wrapped = texels && entry.attrs.len() == 1
+    let head = if texels { entry.span.lo } else { entry.head }
     let marker = match stage {
         .Vertex => "@gpu(vertex)"
         .Fragment => "@gpu(fragment)"
         _ => "@gpu(compute, workgroup: 64)"
     }
     if tree.docs.len() != 1 || !tree.docs[0].text.contains(marker)
-        || tree.docs[0].target != entry.head {
+        || tree.docs[0].target != head {
         fail Problem { at: entry.head, why: "expected /// $marker on final function" }
     }
     if !(stage is .Compute) && tree.docs[0].text.trim() != "/// $marker" {
@@ -44,7 +60,7 @@ priv fn resolve_program(source: str, cooperative: bool, stage: bnaga.ShaderStage
     if sampled && !(stage is .Fragment) {
         fail Problem { at: entry.head, why: "texture gradients require a fragment stage" }
     }
-    let program = Program { stage, sampled }
+    let program = Program { stage, sampled, texels }
     let env = blood.Sigs.empty()
     let spaces: Vec<Option<str>> = []
     // Signature-only prelude for the closed checker. The stock driver also
@@ -61,16 +77,19 @@ priv fn resolve_program(source: str, cooperative: bool, stage: bnaga.ShaderStage
     }
     // Keep the existing SIMD and user symbol numbers stable. The stock
     // compiler checks this scalar intrinsic against the pinned std as well.
-    let root = blood.parse("namespace std; pub fn std.f32.sqrt(x: f32) -> f32 = @intrinsic(\"f32_sqrt\");")?
-    let sqrt_def = blood.resolve.resolve_presented_at(root, 0, names, "std/num.blood")?
-    let sqrt_hash = bind_gpu(mut names, "std.f32.sqrt", 0xffff_ffffu64)
-    let sqrt_sig = blood.check.sig_of(sqrt_def.draft.def, env)?
-    let _ = blood.Sigs.push_instance(mut env, sqrt_hash, sqrt_sig, [])
-    env.names.push("std.f32.sqrt")
-    spaces.push(.Some("std.f32"))
+    let root = blood.parse(if texels { "$SQRT$CASTS" } else { SQRT })?
+    for i in 0..root.items.len() {
+        let scalar = blood.resolve.resolve_presented_at(root, i.to_u32(), names, "std/num.blood")?
+        let name = root.items[i].name.clone()
+        let h = bind_gpu(mut names, name, 0xffff_ffffu64 - i)
+        let sig = blood.check.sig_of(scalar.draft.def, env)?
+        let _ = blood.Sigs.push_instance(mut env, h, sig, [])
+        spaces.push(.Some(if name.starts_with("std.u32") { "std.u32" } else { "std.f32" }))
+        env.names.push(name)
+    }
     for i in 0..tree.items.len() {
         let item = tree.items[i]
-        if (item.attrs.len() != 0 && !(cooperative && i < last)) || item.contracts.len() != 0 || item.generics.len() != 0 {
+        if (item.attrs.len() != 0 && !(cooperative && i < last) && !(wrapped && i == last)) || item.contracts.len() != 0 || item.generics.len() != 0 {
             fail Problem { at: item.head, why: "unsupported kernel attributes, contracts or generics" }
         }
         match item.kind {
