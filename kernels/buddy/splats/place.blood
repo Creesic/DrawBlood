@@ -124,6 +124,16 @@ fn G.store_disk(mut g:G, i:bnaga.ExprId, made:Disk, now:Disk, n:bnaga.ExprId, co
     let ef = g.one(.Pack2x16float,g.pair(g.y(y),g.z(y)))
     let second = g.f.exprs.list([ab,cd,ef,color])
     g.put(g.at(4,g.offset(i,2,1)),g.expr(.Compose { ty,components:second }))
+    let shown = g.invert(g.hidden_part(color,part,6))
+    let start = g.mark()
+    // Use the axes as the colour pass reads them, halves and all.
+    let a = g.one(.Unpack2x16float,ab)
+    let c = g.one(.Unpack2x16float,cd)
+    let e = g.one(.Unpack2x16float,ef)
+    let u1 = g.vec(g.x(a),g.y(a),g.x(c))
+    let v1 = g.vec(g.y(c),g.x(e),g.y(e))
+    for view in 0..2 { g.cover(view.to_u32(),p,u1,v1,part) }
+    g.when(shown,start)
 }
 
 fn G.place(mut g:G, pair:bnaga.TypeId) {
@@ -137,6 +147,10 @@ fn G.place(mut g:G, pair:bnaga.TypeId) {
     g.bind("flesh",g.quad,16,0,false)
     g.bind("near",g.quad,16,53,false)
     g.bind("ease",g.quad,16,0,false)
+    g.bind("views",g.quad,16,32,false)
+    let atom = g.m.types.insert(.None,.Atomic(bnaga.U32),bnaga.Span {})
+    let bins = g.m.types.insert(.None,.Array { base:atom,size:.Dynamic,stride:4 },bnaga.Span {})
+    g.buf.push(bind_buffer(mut g.m,mut g.f,"bins",bins,.Storage { access:bnaga.ACCESS_LOAD | bnaga.ACCESS_STORE },0,10))
     let id = g.f.exprs.push(.FunctionArgument(0),bnaga.Span {})
     let i = g.x(id)
     g.stop_if(g.ge(i,g.bits(g.x(g.frame(2)))))

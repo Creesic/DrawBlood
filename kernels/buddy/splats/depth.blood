@@ -1,0 +1,89 @@
+namespace drawblood
+
+// Shadow and camera depth, written straight from placement. A splat covers a
+// few pixels, so three vertex invocations per pass cost far more than testing
+// those pixels here. Views hold 16 rows each: the matrix, the direction and
+// distance of the push, then the least axis, extent and first word.
+const FAR: u32 = 0x3f80_0000
+
+fn G.view_row(mut g:G, view:u32, k:u32) -> bnaga.ExprId { g.read(9,g.u(view*16+k)) }
+
+fn G.bin(mut g:G, size:bnaga.ExprId, x:bnaga.ExprId, y:bnaga.ExprId) -> bnaga.ExprId {
+    g.add(g.add(g.mul(g.uint(y),g.uint(g.y(size))),g.uint(x)),g.bits(g.w(size)))
+}
+fn G.cover(mut g:G, view:u32, p:bnaga.ExprId, u0:bnaga.ExprId, v0:bnaga.ExprId, part:bnaga.ExprId) {
+    let eye = g.view_row(view,4)
+    let size = g.view_row(view,5)
+    let least = g.x(size)
+    let width = g.y(size)
+    let height = g.z(size)
+    let reach = g.reach(part)
+    let u = g.scale(g.expand_axis(u0,reach,least),reach)
+    let v = g.scale(g.expand_axis(v0,reach,least),reach)
+    let back = g.setback(part,g.w(eye),least)
+    let cols:Vec<bnaga.ExprId> = [g.view_row(view,0),g.view_row(view,1),g.view_row(view,2),g.view_row(view,3)]
+    let m = g.matrix(cols)
+    let a = g.mul(m,g.pack(g.add(p,g.scale(g.xyz(eye),back)),g.r(1.0)))
+    let b = g.mul(m,g.pack(u,g.r(0.0)))
+    let c = g.mul(m,g.pack(v,g.r(0.0)))
+    // Axes in pixels around the projected centre, times w.
+    let sx = g.div(g.x(a),g.w(a))
+    let sy = g.div(g.y(a),g.w(a))
+    let hw = g.mul(width,g.r(0.5))
+    let hh = g.mul(height,g.r(-0.5))
+    let bx = g.mul(g.sub(g.x(b),g.mul(sx,g.w(b))),hw)
+    let by = g.mul(g.sub(g.y(b),g.mul(sy,g.w(b))),hh)
+    let cx = g.mul(g.sub(g.x(c),g.mul(sx,g.w(c))),hw)
+    let cy = g.mul(g.sub(g.y(c),g.mul(sy,g.w(c))),hh)
+    let det = g.sub(g.mul(bx,cy),g.mul(by,cx))
+    let px = g.sub(g.mul(g.add(sx,g.r(1.0)),hw),g.r(0.5))
+    let py = g.sub(g.mul(g.sub(sy,g.r(1.0)),hh),g.r(0.5))
+    let grow = g.div(g.r(0.8451),g.w(a))
+    let ex = g.add(g.mul(grow,g.length(g.vec(bx,cx,g.r(0.0)))),g.r(0.01))
+    let ey = g.add(g.mul(grow,g.length(g.vec(by,cy,g.r(0.0)))),g.r(0.01))
+    let left = g.max(g.one(.Ceil,g.sub(px,ex)),g.r(0.0))
+    let right = g.min(g.one(.Floor,g.add(px,ex)),g.sub(width,g.r(1.0)))
+    let bottom = g.min(g.one(.Floor,g.add(py,ey)),g.sub(height,g.r(1.0)))
+    let x = g.local(g.real,left)
+    let y = g.local(g.real,g.max(g.one(.Ceil,g.sub(py,ey)),g.r(0.0)))
+    // Comparisons with NaN are false. A splat that is nowhere must not reach
+    // the loop: min and max would drop the NaN and cover the whole picture.
+    let sane = g.both(g.lt(ex,width),g.lt(ey,height))
+    let fits = g.both(g.both(g.le(left,right),sane),g.both(g.gt(g.w(a),g.r(0.0)),g.gt(g.one(.Abs,det),g.r(0.0))))
+    let begin = g.mark()
+    let top = g.mark()
+    let i = g.load(x)
+    let j = g.load(y)
+    g.break_if(g.gt(j,bottom))
+    let dx = g.sub(i,px)
+    let dy = g.sub(j,py)
+    // Disc coordinates over w, and 1/w. All three are linear on the screen.
+    let s = g.div(g.sub(g.mul(cy,dx),g.mul(cx,dy)),det)
+    let t = g.div(g.sub(g.mul(bx,dy),g.mul(by,dx)),det)
+    let q = g.div(g.sub(g.sub(g.r(1.0),g.mul(g.w(b),s)),g.mul(g.w(c),t)),g.w(a))
+    let z = g.add(g.mul(g.z(a),q),g.add(g.mul(g.z(b),s),g.mul(g.z(c),t)))
+    let on = g.le(g.add(g.sq(s),g.sq(t)),g.mul(g.r(0.7),g.sq(q)))
+    let hit = g.both(on,g.both(g.ge(z,g.r(0.0)),g.le(z,g.r(1.0))))
+    let start = g.mark()
+    let word = g.bin(size,i,j)
+    let pointer = g.at(10,word)
+    g.code.push(.Atomic { pointer,fun:.Max,value:g.sub(g.u(FAR),g.bits(z)),result:.None })
+    g.when(hit,start)
+    let last = g.ge(i,right)
+    g.put(x,g.pick(last,left,g.add(i,g.r(1.0))))
+    g.put(y,g.pick(last,g.add(j,g.r(1.0)),j))
+    g.cycle(top)
+    g.when(fits,begin)
+}
+
+// Hand the finished map to the depth test and the shadow lookup.
+fn G.settle(mut g:G) {
+    g.rows("view",0,0,6)
+    let ty = g.m.types.insert(.None,.Array { base:g.word,size:.Dynamic,stride:4 },bnaga.Span {})
+    g.buf.push(bind_buffer(mut g.m,mut g.f,"bins",ty,.Storage { access:bnaga.ACCESS_LOAD },0,1))
+    let px = g.one(.Floor,g.xy(g.pos()))
+    let size = g.frame(5)
+    let word = g.bin(size,g.x(px),g.y(px))
+    g.f.result = .Some(bnaga.FunctionResult { ty:g.real,binding:.Some(.BuiltIn(.FragDepth)) })
+    g.ret(g.float_bits(g.sub(g.u(FAR),g.read(1,word))))
+}

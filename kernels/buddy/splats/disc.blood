@@ -25,17 +25,26 @@ fn G.unfold(mut g:G, word:bnaga.ExprId) -> bnaga.ExprId {
     let n = g.unit(g.vec(g.sub(x,g.mul(t,g.sign1(x))),g.sub(y,g.mul(t,g.sign1(y))),z))
     g.pick(g.lt(g.z(n),g.r(-0.2)),g.neg(n),n)
 }
-fn G.hidden_part(mut g:G, color:bnaga.ExprId, part:bnaga.ExprId) -> bnaga.ExprId {
+fn G.hidden_part(mut g:G, color:bnaga.ExprId, part:bnaga.ExprId, row:u32) -> bnaga.ExprId {
     let code = g.shr(color,g.u(28))
     let last = g.eq(code,g.u(15))
     let under = g.either(g.both(g.ge(code,g.u(7)),g.le(code,g.u(11))),last)
     let panel = g.pick(under,g.pick(last,g.u(12),g.sub(code,g.u(6))),code)
     let fabric = g.garment_id(panel)
-    let pinch = g.frame(8)
+    let pinch = g.frame(row)
     let only = g.bits(g.y(pinch))
     let off = g.ne(g.mask(g.bits(g.x(pinch)),fabric),g.u(0))
     let other = g.either(under,g.either(g.ne(fabric,only),g.invert(g.part(part,9,10))))
     g.pick(g.ne(only,g.u(0)),other,g.ne(off,under))
+}
+
+fn G.reach(mut g:G, part:bnaga.ExprId) -> bnaga.ExprId {
+    g.mul(g.r(1.62),g.pick(g.eq(part,g.u(7)),g.r(1.25),g.r(1.0)))
+}
+fn G.setback(mut g:G, part:bnaga.ExprId, push:bnaga.ExprId, least:bnaga.ExprId) -> bnaga.ExprId {
+    let cloth = g.either(g.part(part,9,10),g.eq(part,g.u(14)))
+    let bias = g.pick(cloth,g.r(-0.0015),g.pick(g.part(part,1,2),g.r(0.0005),g.pick(g.part(part,3,4),g.r(-0.0004),g.r(0.0))))
+    g.add(g.add(push,g.pick(g.gt(push,g.r(0.0)),least,g.r(0.0))),bias)
 }
 
 // One enclosing triangle per projected ellipse, with the same depth biases
@@ -49,7 +58,7 @@ fn G.disc(mut g:G) {
     let b = g.read(1,g.offset(index,2,1))
     let color = g.w(b)
     let part = g.field(color,24,15)
-    let hide = g.hidden_part(color,part)
+    let hide = g.hidden_part(color,part,8)
     let ab = g.one(.Unpack2x16float,g.x(b))
     let cd = g.one(.Unpack2x16float,g.y(b))
     let ef = g.one(.Unpack2x16float,g.z(b))
@@ -57,15 +66,13 @@ fn G.disc(mut g:G) {
     let top = g.eq(k,g.u(2))
     let cx = g.pick(top,g.r(0.0),g.pick(g.eq(k,g.u(0)),g.r(-1.7320508),g.r(1.7320508)))
     let cy = g.pick(top,g.r(2.0),g.r(-1.0))
-    let reach = g.mul(g.r(1.62),g.pick(g.eq(part,g.u(7)),g.r(1.25),g.r(1.0)))
+    let reach = g.reach(part)
     let eye = g.frame(5)
     let least = g.x(eye)
     let push = g.y(eye)
     let u = g.expand_axis(g.vec(g.x(ab),g.y(ab),g.x(cd)),reach,least)
     let v = g.expand_axis(g.vec(g.y(cd),g.x(ef),g.y(ef)),reach,least)
-    let cloth = g.either(g.part(part,9,10),g.eq(part,g.u(14)))
-    let bias = g.pick(cloth,g.r(-0.0015),g.pick(g.part(part,1,2),g.r(0.0005),g.pick(g.part(part,3,4),g.r(-0.0004),g.r(0.0))))
-    let back = g.add(g.add(push,g.pick(g.gt(push,g.r(0.0)),least,g.r(0.0))),bias)
+    let back = g.setback(part,push,least)
     let centre = g.vec(g.float_bits(g.x(a)),g.float_bits(g.y(a)),g.float_bits(g.z(a)))
     let p = g.add(centre,g.scale(g.add(g.scale(u,cx),g.scale(v,cy)),reach))
     let proj = g.project(0,g.add(p,g.scale(g.xyz(g.frame(4)),back)))
