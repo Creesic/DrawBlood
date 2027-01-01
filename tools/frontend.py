@@ -24,6 +24,17 @@ def splice(path, anchor, replacement):
     path.write_text(text.replace(anchor, replacement), encoding="utf8")
 
 
+def stage_workgroup_layout(base):
+    # Workgroup arrays use implicit layout in core Vulkan. The checked subset
+    # keeps these fixed-size tiles distinct from runtime storage arrays.
+    stride = "if !has_bool { decorate(mut w, id, DECO_ARRAY_STRIDE, [stride]) }"
+    splice(base / "pkg/bnaga/spv/types.blood", stride, """let shared_tile = false
+                for g in m.globals {
+                    if g.space is .WorkGroup && g.ty.ix == ty.ix { shared_tile = true }
+                }
+                if !has_bool && !shared_tile { decorate(mut w, id, DECO_ARRAY_STRIDE, [stride]) }""")
+
+
 def stage_compiler(base):
     pin = LOCK["blood"]
     if not SOURCE.exists():
@@ -41,14 +52,7 @@ def stage_compiler(base):
     binary = "    put(mut b.body, code, [ty, id, x, y])"
     splice(base / "pkg/bnaga/spv/expr.blood", binary,
            "    if float && op is .Add | .Subtract | .Multiply | .Divide { decorate(mut w, id, 42, []) }\n" + binary)
-    # Workgroup arrays use implicit layout in core Vulkan. The checked subset
-    # keeps these fixed-size tiles distinct from runtime storage arrays.
-    stride = "if !has_bool { decorate(mut w, id, DECO_ARRAY_STRIDE, [stride]) }"
-    splice(base / "pkg/bnaga/spv/types.blood", stride, """let shared_tile = false
-                for g in m.globals {
-                    if g.space is .WorkGroup && g.ty.ix == ty.ix { shared_tile = true }
-                }
-                if !has_bool && !shared_tile { decorate(mut w, id, DECO_ARRAY_STRIDE, [stride]) }""")
+    stage_workgroup_layout(base)
     members.append("pkg/bnaga")
     (base / "workspace.blood").write_text("Workspace { members: " + json.dumps(members) + " }\n")
     shutil.copyfile(SOURCE / "package.blood", base / "package.blood")

@@ -1,0 +1,38 @@
+namespace drawblood
+
+// Explicit set and binding numbers decouple the shader interface from
+// declaration order. The host can bind several typed buffers per pass.
+fn bind_buffer(mut m: bnaga.Module, mut f: bnaga.Function, move name: str,
+               ty: bnaga.TypeId, space: bnaga.AddressSpace, group: u32, binding: u32) -> bnaga.ExprId {
+    let ix = m.globals.len().to_u32()
+    m.globals.push(bnaga.GlobalVariable {
+        name: .Some(name), space, ty, init: .None, memory: 0,
+        binding: .Some(bnaga.ResourceBinding { group, binding }),
+    })
+    f.exprs.push(.GlobalVariable(bnaga.GlobalId { ix }), bnaga.Span {})
+}
+
+// Each dispatch owns an explicit, ordered list of output slots. Check
+// actual writes (including atomics) even for read/write scratch bindings.
+// Unused bindings are legal so multiple stages can share one host layout.
+fn emit_pass(move m: bnaga.Module, width: u32, outputs: Vec<bnaga.ResourceBinding>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if m.entry_points.len() != 1 || width == 0 { return refuse("expected a single compute pass with nonzero width") }
+    if !(m.entry_points[0].stage is .Compute) { return refuse("expected a compute entry point") }
+    m.entry_points[0].workgroup_size.x = width
+    let info = try {
+        bnaga.validate(m, bnaga.ValidationOptions {
+            flags: bnaga.CHECK_ALL, capabilities: 0,
+            subgroup_stages: .Some(0), subgroup_operations: .Some(0),
+            cooperative_matrices: .Some([]), overrides_resolved: true,
+        })?
+    } catch { e => return refuse(std.text.join(e.chain, ": ")) }
+    let actual: Vec<bnaga.ResourceBinding> = []
+    for k in 0..m.globals.len() {
+        let use_flags = info.entry_points[0].global_uses[k]
+        if (use_flags & (bnaga.USE_WRITE | bnaga.USE_ATOMIC)) != 0 {
+            if m.globals[k].binding is .Some(slot) { actual.push(slot) }
+        }
+    }
+    if actual != outputs { return refuse("compute pass wrote unexpected output bindings") }
+    emit(m,info)
+}
